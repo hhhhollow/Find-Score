@@ -1,15 +1,18 @@
 """BISTU SSO login and grade API access."""
 
 import json
+import ssl
 import time
 import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
+import certifi
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+from urllib3.util.ssl_ import create_urllib3_context
 
 from .crypto import encrypt_sm2
 from .storage import atomic_write_json
@@ -31,7 +34,43 @@ USER_AGENT = (
 )
 GRADE_PAGE_SIZE = 200
 MAX_GRADE_PAGES = 100
+CONNECT_TIMEOUT = 5.0
+READ_TIMEOUT = 10.0
+REQUEST_TIMEOUT: tuple[float, float] = (CONNECT_TIMEOUT, READ_TIMEOUT)
+AUTH_TIMEOUT: tuple[float, float] = (CONNECT_TIMEOUT, 15.0)
 _TRANSIENT_STATUSES = {502, 503, 504}
+
+# jwxt.bistu.edu.cn omits the intermediate CA (GlobalSign RSA OV SSL CA 2018)
+# in its TLS handshake. Including it alongside certifi roots allows strict
+# certificate chain verification to succeed.
+_BISTU_INTERMEDIATE_CA_PEM = """\
+-----BEGIN CERTIFICATE-----
+MIIETjCCAzagAwIBAgINAe5fIh38YjvUMzqFVzANBgkqhkiG9w0BAQsFADBMMSAw
+HgYDVQQLExdHbG9iYWxTaWduIFJvb3QgQ0EgLSBSMzETMBEGA1UEChMKR2xvYmFs
+U2lnbjETMBEGA1UEAxMKR2xvYmFsU2lnbjAeFw0xODExMjEwMDAwMDBaFw0yODEx
+MjEwMDAwMDBaMFAxCzAJBgNVBAYTAkJFMRkwFwYDVQQKExBHbG9iYWxTaWduIG52
+LXNhMSYwJAYDVQQDEx1HbG9iYWxTaWduIFJTQSBPViBTU0wgQ0EgMjAxODCCASIw
+DQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKdaydUMGCEAI9WXD+uu3Vxoa2uP
+UGATeoHLl+6OimGUSyZ59gSnKvuk2la77qCk8HuKf1UfR5NhDW5xUTolJAgvjOH3
+idaSz6+zpz8w7bXfIa7+9UQX/dhj2S/TgVprX9NHsKzyqzskeU8fxy7quRU6fBhM
+abO1IFkJXinDY+YuRluqlJBJDrnw9UqhCS98NE3QvADFBlV5Bs6i0BDxSEPouVq1
+lVW9MdIbPYa+oewNEtssmSStR8JvA+Z6cLVwzM0nLKWMjsIYPJLJLnNvBhBWk0Cq
+o8VS++XFBdZpaFwGue5RieGKDkFNm5KQConpFmvv73W+eka440eKHRwup08CAwEA
+AaOCASkwggElMA4GA1UdDwEB/wQEAwIBhjASBgNVHRMBAf8ECDAGAQH/AgEAMB0G
+A1UdDgQWBBT473/yzXhnqN5vjySNiPGHAwKz6zAfBgNVHSMEGDAWgBSP8Et/qC5F
+JK5NUPpjmove4t0bvDA+BggrBgEFBQcBAQQyMDAwLgYIKwYBBQUHMAGGImh0dHA6
+Ly9vY3NwMi5nbG9iYWxzaWduLmNvbS9yb290cjMwNgYDVR0fBC8wLTAroCmgJ4Yl
+aHR0cDovL2NybC5nbG9iYWxzaWduLmNvbS9yb290LXIzLmNybDBHBgNVHSAEQDA+
+MDwGBFUdIAAwNDAyBggrBgEFBQcCARYmaHR0cHM6Ly93d3cuZ2xvYmFsc2lnbi5j
+b20vcmVwb3NpdG9yeS8wDQYJKoZIhvcNAQELBQADggEBAJmQyC1fQorUC2bbmANz
+EdSIhlIoU4r7rd/9c446ZwTbw1MUcBQJfMPg+NccmBqixD7b6QDjynCy8SIwIVbb
+0615XoFYC20UgDX1b10d65pHBf9ZjQCxQNqQmJYaumxtf4z1s4DfjGRzNpZ5eWl0
+6r/4ngGPoJVpjemEuunl1Ig423g7mNA2eymw0lIYkN5SQwCuaifIFJ6GlazhgDEw
+fpolu4usBCOmmQDo8dIm7A9+O4orkjgTHY+GzYZSR+Y0fFukAj6KYXwidlNalFMz
+hriSqHKvoflShx8xpfywgVcvzfTO3PYkz6fiNJBonf6q8amaEsybwMbDqKWwIX7e
+SPY=
+-----END CERTIFICATE-----
+"""
 
 
 class Grade(TypedDict, total=False):
@@ -78,6 +117,29 @@ def _text(value: object, default: str = "") -> str:
     return result if result else default
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    context = create_urllib3_context()
+    context.load_verify_locations(cafile=certifi.where())
+    context.load_verify_locations(cadata=_BISTU_INTERMEDIATE_CA_PEM)
+    return context
+
+
+class _BistuHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter that supplies the missing BISTU intermediate CA certificate."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._ssl_context = _build_ssl_context()
+        super().__init__(*args, **kwargs)
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs["ssl_context"] = self._ssl_context
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs["ssl_context"] = self._ssl_context
+        return super().proxy_manager_for(*args, **kwargs)
+
+
 def _build_session() -> requests.Session:
     """Build a session that automatically retries GET requests only.
 
@@ -86,12 +148,15 @@ def _build_session() -> requests.Session:
     """
     session = requests.Session()
     retry = Retry(
-        total=3,
-        backoff_factor=1,
+        total=2,
+        connect=2,
+        read=1,
+        status=2,
+        backoff_factor=0.5,
         status_forcelist=sorted(_TRANSIENT_STATUSES),
         allowed_methods=frozenset({"GET"}),
     )
-    adapter = HTTPAdapter(max_retries=retry)
+    adapter = _BistuHTTPAdapter(max_retries=retry)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
@@ -176,7 +241,7 @@ class JwxtSession:
                 SSO_LOGIN_URL,
                 params={"service": JWXT_SERVICE},
                 allow_redirects=False,
-                timeout=15,
+                timeout=REQUEST_TIMEOUT,
             )
         except requests.RequestException as err:
             raise SsoLoginError(f"访问 SSO 登录页失败: {err}") from err
@@ -186,7 +251,7 @@ class JwxtSession:
             loc = response.headers.get("Location")
             if loc:
                 try:
-                    self.session.get(urllib.parse.urljoin(SSO_HOST, loc), timeout=15)
+                    self.session.get(urllib.parse.urljoin(SSO_HOST, loc), timeout=REQUEST_TIMEOUT)
                     cookie_info_raw = self.session.cookies.get("COOKIE_INFO")
                 except requests.RequestException:
                     pass
@@ -217,7 +282,7 @@ class JwxtSession:
     def _fetch_public_key(self) -> str:
         """获取国密 SM2 公钥。"""
         try:
-            response = self.session.get(SSO_RULES_URL, timeout=15)
+            response = self.session.get(SSO_RULES_URL, timeout=REQUEST_TIMEOUT)
             response.raise_for_status()
             payload = response.json()
         except requests.RequestException as err:
@@ -253,7 +318,7 @@ class JwxtSession:
             response = self.session.post(
                 SSO_SUBMIT_URL,
                 json=payload,
-                timeout=20,
+                timeout=AUTH_TIMEOUT,
             )
             response.raise_for_status()
             res = response.json()
@@ -289,25 +354,28 @@ class JwxtSession:
             response = self.session.get(
                 f"{CJZHCXAPP}/*default/index.do",
                 params={"THEME": "indigo", "forceApp": "cjzhcxapp"},
-                timeout=15,
+                timeout=REQUEST_TIMEOUT,
                 allow_redirects=False,
             )
         except requests.RequestException:
             return False
         return 200 <= response.status_code < 300
 
-    def login(self) -> bool:
-        """执行全新 SSO 登录流程。"""
-        self.session.cookies.clear()
-        flow_key = self._fetch_sso_handshake()
-        public_key = self._fetch_public_key()
-        service_target = self._submit_login(flow_key, public_key)
+    def _clear_jwxt_cookies(self) -> None:
+        to_remove = [
+            (cookie.domain, cookie.path, cookie.name)
+            for cookie in self.session.cookies
+            if "jwxt.bistu.edu.cn" in (cookie.domain or "")
+        ]
+        for domain, path, name in to_remove:
+            self.session.cookies.clear(domain=domain, path=path, name=name)
 
+    def _consume_ticket(self, service_target: str) -> bool:
         if not service_target.startswith("http"):
             service_target = urllib.parse.urljoin(SSO_HOST, service_target)
 
         try:
-            response = self.session.get(service_target, allow_redirects=True, timeout=20)
+            response = self.session.get(service_target, allow_redirects=True, timeout=AUTH_TIMEOUT)
             response.raise_for_status()
         except requests.RequestException as err:
             raise SsoLoginError(f"消费 SSO Ticket 失败: {err}") from err
@@ -318,12 +386,51 @@ class JwxtSession:
         self._save_cookies()
         return True
 
+    def _try_tgc_login(self) -> bool:
+        """若存在有效的 SSO TGC Cookie，直接换取 CAS Ticket 续期教务会话。"""
+        if not self.session.cookies.get("TGC"):
+            return False
+
+        self._clear_jwxt_cookies()
+        try:
+            response = self.session.get(
+                SSO_LOGIN_URL,
+                params={"service": JWXT_SERVICE},
+                allow_redirects=False,
+                timeout=REQUEST_TIMEOUT,
+            )
+        except requests.RequestException:
+            return False
+
+        if response.status_code not in (301, 302, 303, 307):
+            return False
+
+        loc = response.headers.get("Location") or ""
+        if "ticket=" not in loc:
+            return False
+
+        try:
+            return self._consume_ticket(loc)
+        except SsoLoginError:
+            return False
+
+    def login(self) -> bool:
+        """优先尝试使用 TGC 免密续期，失败则执行全新 SSO 登录流程。"""
+        if self._try_tgc_login():
+            return True
+
+        self.session.cookies.clear()
+        flow_key = self._fetch_sso_handshake()
+        public_key = self._fetch_public_key()
+        service_target = self._submit_login(flow_key, public_key)
+        return self._consume_ticket(service_target)
+
 
     def _post_json(
         self,
         url: str,
         data: dict[str, str] | None = None,
-        retries: int = 3,
+        retries: int = 2,
     ) -> dict[str, object]:
         """POST an idempotent grade query with explicit bounded retries."""
         attempts = max(1, retries)
@@ -332,7 +439,7 @@ class JwxtSession:
                 response = self.session.post(
                     url,
                     data=data or {},
-                    timeout=15,
+                    timeout=REQUEST_TIMEOUT,
                     allow_redirects=False,
                 )
             except requests.RequestException:

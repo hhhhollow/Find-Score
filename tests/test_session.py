@@ -7,6 +7,7 @@ import requests
 
 from grade_monitor.session import (
     GRADE_PAGE_SIZE,
+    REQUEST_TIMEOUT,
     ApiError,
     JwxtSession,
     SsoLoginError,
@@ -222,6 +223,24 @@ class SessionResponseTests(unittest.TestCase):
         self.assertEqual(client.session.post.call_count, 2)
         sleep.assert_called_once_with(1)
 
+    def test_grade_post_bounds_timeout_and_retries(self) -> None:
+        client = object.__new__(JwxtSession)
+        client.session = Mock()
+        client.session.post.side_effect = requests.ReadTimeout("timed out")
+
+        with (
+            patch("grade_monitor.session.time.sleep") as sleep,
+            self.assertRaises(requests.ReadTimeout),
+        ):
+            client._post_json("https://example.invalid/query", {"a": "b"})
+
+        self.assertEqual(client.session.post.call_count, 2)
+        self.assertEqual(
+            client.session.post.call_args.kwargs["timeout"],
+            REQUEST_TIMEOUT,
+        )
+        sleep.assert_called_once_with(1)
+
     def test_malformed_details_is_api_error(self) -> None:
         client = object.__new__(JwxtSession)
         client._post_json = Mock(
@@ -233,6 +252,73 @@ class SessionResponseTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ApiError, "itemScores"):
             client.fetch_grade_details("wid")
+
+    def test_session_adapter_configures_ssl_context(self) -> None:
+        session = _build_session()
+        try:
+            adapter = session.get_adapter("https://")
+            self.assertIsNotNone(getattr(adapter, "_ssl_context", None))
+        finally:
+            session.close()
+
+    def test_login_uses_valid_tgc_without_password_submission(self) -> None:
+        client = JwxtSession("2024012345", "secret")
+        self.addCleanup(client.close)
+        client.session.cookies.set("TGC", "TGT-valid", domain=".sso.bistu.edu.cn", path="/")
+        client.session.cookies.set("_WEU", "stale", domain="jwxt.bistu.edu.cn", path="/jwapp/")
+
+        tgc_redirect = Mock(
+            status_code=302,
+            headers={
+                "Location": "https://jwxt.bistu.edu.cn/jwapp/sys/yjsrzfwapp/bistuLogin/casLogin.do?ticket=ST-123"
+            },
+        )
+        ticket_consumed = Mock(
+            status_code=200,
+            url="https://jwxt.bistu.edu.cn/jwapp/sys/homeapp/index.do",
+        )
+        app_context = Mock(status_code=200)
+
+        with (
+            patch.object(
+                client.session,
+                "get",
+                side_effect=[tgc_redirect, ticket_consumed, app_context],
+            ),
+            patch.object(client, "_fetch_sso_handshake") as handshake,
+            patch.object(client, "_save_cookies") as save_cookies,
+        ):
+            self.assertTrue(client.login())
+            handshake.assert_not_called()
+            save_cookies.assert_called_once()
+            self.assertEqual(client.session.cookies.get("TGC"), "TGT-valid")
+            self.assertIsNone(client.session.cookies.get("_WEU"))
+
+    def test_login_falls_back_to_password_when_tgc_expired(self) -> None:
+        client = JwxtSession("2024012345", "secret")
+        self.addCleanup(client.close)
+        client.session.cookies.set("TGC", "TGT-expired", domain=".sso.bistu.edu.cn", path="/")
+
+        tgc_redirect = Mock(
+            status_code=302,
+            headers={"Location": "https://sso.bistu.edu.cn?timestamp=123"},
+        )
+        with (
+            patch.object(client.session, "get", return_value=tgc_redirect),
+            patch.object(client, "_fetch_sso_handshake", return_value="flow.1") as handshake,
+            patch.object(client, "_fetch_public_key", return_value="pub"),
+            patch.object(
+                client,
+                "_submit_login",
+                return_value="https://jwxt.bistu.edu.cn/casLogin.do?ticket=ST-456",
+            ),
+            patch.object(client, "_consume_ticket", return_value=True) as consume,
+        ):
+            self.assertTrue(client.login())
+            handshake.assert_called_once()
+            consume.assert_called_once_with(
+                "https://jwxt.bistu.edu.cn/casLogin.do?ticket=ST-456"
+            )
 
 
 if __name__ == "__main__":

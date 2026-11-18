@@ -14,7 +14,13 @@ from logging.handlers import RotatingFileHandler
 
 from requests import RequestException
 
-from .config import DEFAULT_ALERT_COOLDOWN_HOURS, AppConfig, ConfigError, load_config
+from .config import (
+    DEFAULT_ALERT_COOLDOWN_HOURS,
+    DEFAULT_ALERT_FAILURE_THRESHOLD,
+    AppConfig,
+    ConfigError,
+    load_config,
+)
 from .notify import send_alert, send_bark, send_recovery
 from .session import (
     ApiError,
@@ -266,8 +272,13 @@ def handle_failure(error: Exception, cfg: AppConfig | None = None) -> None:
     status = load_status()
 
     last_status = str(status.get("status") or "HEALTHY")
-    last_notified = _safe_float(status.get("last_error_notified_at"), 0.0)
-    failures = _safe_int(status.get("consecutive_failures"), 0) + 1
+    if last_status == "HEALTHY":
+        last_notified = 0.0
+        failures = 1
+        status["last_error_notified_at"] = 0
+    else:
+        last_notified = _safe_float(status.get("last_error_notified_at"), 0.0)
+        failures = _safe_int(status.get("consecutive_failures"), 0) + 1
 
     status["status"] = "UNHEALTHY"
     status["last_error"] = str(error)
@@ -278,7 +289,17 @@ def handle_failure(error: Exception, cfg: AppConfig | None = None) -> None:
     if cfg and "alert_cooldown_hours" in cfg:
         cooldown = _safe_float(cfg["alert_cooldown_hours"], DEFAULT_ALERT_COOLDOWN_HOURS) * 3600
 
-    should_notify = (last_status == "HEALTHY") or (now - last_notified >= cooldown)
+    threshold = DEFAULT_ALERT_FAILURE_THRESHOLD
+    if cfg and "alert_failure_threshold" in cfg:
+        threshold = max(
+            1,
+            _safe_int(cfg["alert_failure_threshold"], DEFAULT_ALERT_FAILURE_THRESHOLD),
+        )
+
+    if last_notified <= 0:
+        should_notify = isinstance(error, SsoVerificationRequired) or failures >= threshold
+    else:
+        should_notify = (now - last_notified) >= cooldown
 
     if should_notify and cfg is not None:
         if isinstance(error, SsoVerificationRequired):
@@ -318,7 +339,10 @@ def _fetch_grades(client: JwxtSession) -> list[Grade]:
     except SessionExpired:
         if not client.login():
             raise RuntimeError("教务系统登录失败")
-        return client.fetch_all_grades()
+        try:
+            return client.fetch_all_grades()
+        except SessionExpired as error:
+            raise SessionExpired(f"重新登录后会话仍无效 ({error})") from error
 
 
 def _send(cfg: AppConfig, text: str, title: str) -> bool:
@@ -426,7 +450,14 @@ def main() -> int:
     except LockContentionError as error:
         log.info("%s，跳过本次执行", error)
         return 0
-    except (ConfigError, OSError, RuntimeError, RequestException, SsoLoginError) as error:
+    except (
+        ConfigError,
+        OSError,
+        RuntimeError,
+        RequestException,
+        SessionExpired,
+        SsoLoginError,
+    ) as error:
         log.error("%s", error)
         handle_failure(error, cfg)
         return 1

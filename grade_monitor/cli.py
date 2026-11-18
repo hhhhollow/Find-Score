@@ -13,6 +13,7 @@ from .__main__ import main as check_main
 from .config import ConfigError, load_config
 from .notify import send_bark
 from .service import main as service_main
+from .session import _build_session
 from .storage import CONFIG_FILE, COOKIES_FILE, LOG_FILE, atomic_write_json, load_status
 
 _SERVICE_ACTIONS = ("start", "stop", "restart", "status", "render")
@@ -47,6 +48,9 @@ def _show_config() -> int:
     cooldown = cfg.get("alert_cooldown_hours")
     if cooldown is not None:
         print(f"告警冷却: {cooldown:g} 小时")
+    threshold = cfg.get("alert_failure_threshold")
+    if threshold is not None:
+        print(f"告警阈值: 连续失败 {threshold} 次")
     bark = cfg["bark"]
     print(f"Bark: {bark['server']} | {bark['group']} | {bark['sound']}")
 
@@ -158,7 +162,7 @@ def _parse_cookie_input(raw: str) -> list[dict[str, str]]:
 
 
 def _verify_cookies(cookies_list: list[dict[str, str]], retries: int = 2) -> bool:
-    s = requests.Session()
+    s = _build_session()
     try:
         for c in cookies_list:
             s.cookies.set(
@@ -183,7 +187,7 @@ def _verify_cookies(cookies_list: list[dict[str, str]], retries: int = 2) -> boo
                 r = s.post(
                     "https://jwxt.bistu.edu.cn/jwapp/sys/cjzhcxapp/modules/wdcj/cxwdcj.do",
                     data={"pageSize": "1", "pageNumber": "1"},
-                    timeout=10,
+                    timeout=(5.0, 10.0),
                     allow_redirects=False,
                 )
                 if r.status_code in (301, 302, 401, 403):

@@ -4,33 +4,50 @@ from unittest.mock import MagicMock, patch
 
 from grade_monitor.__main__ import (
     LockContentionError,
+    _fetch_grades,
     handle_failure,
     main,
     record_success,
 )
-from grade_monitor.session import SsoVerificationRequired
+from grade_monitor.session import SessionExpired, SsoVerificationRequired
 
 
 class AlertDebouncingTests(unittest.TestCase):
     @patch("grade_monitor.__main__.save_status")
     @patch("grade_monitor.__main__.load_status")
     @patch("grade_monitor.__main__.send_alert")
-    def test_first_failure_sends_alert(self, send_alert_mock: MagicMock, load_status_mock: MagicMock, save_status_mock: MagicMock) -> None:
+    def test_transient_failure_alerts_after_threshold(
+        self,
+        send_alert_mock: MagicMock,
+        load_status_mock: MagicMock,
+        save_status_mock: MagicMock,
+    ) -> None:
+        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
+
+        # 1st transient failure: marks UNHEALTHY but suppresses immediate Bark alarm
         load_status_mock.return_value = {
             "status": "HEALTHY",
             "last_error_notified_at": 0,
             "consecutive_failures": 0,
         }
-        send_alert_mock.return_value = True
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
+        handle_failure(RuntimeError("网络超时"), cfg)
 
+        send_alert_mock.assert_not_called()
+        first_saved = save_status_mock.call_args[0][0]
+        self.assertEqual(first_saved["status"], "UNHEALTHY")
+        self.assertEqual(first_saved["consecutive_failures"], 1)
+        self.assertEqual(first_saved["last_error_notified_at"], 0)
+
+        # 2nd consecutive failure: reaches default threshold (2) and triggers alert
+        load_status_mock.return_value = dict(first_saved)
+        send_alert_mock.return_value = True
         handle_failure(RuntimeError("网络超时"), cfg)
 
         send_alert_mock.assert_called_once()
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["status"], "UNHEALTHY")
-        self.assertEqual(saved["consecutive_failures"], 1)
-        self.assertGreater(saved["last_error_notified_at"], 0)
+        second_saved = save_status_mock.call_args[0][0]
+        self.assertEqual(second_saved["status"], "UNHEALTHY")
+        self.assertEqual(second_saved["consecutive_failures"], 2)
+        self.assertGreater(second_saved["last_error_notified_at"], 0)
 
     @patch("grade_monitor.__main__.save_status")
     @patch("grade_monitor.__main__.load_status")
@@ -285,10 +302,11 @@ class AlertDebouncingTests(unittest.TestCase):
 
         # Should not raise ValueError
         handle_failure(RuntimeError("网络失败"), cfg)
+        send_alert_mock.assert_not_called()
         saved = save_status_mock.call_args[0][0]
         self.assertEqual(saved["status"], "UNHEALTHY")
         self.assertEqual(saved["consecutive_failures"], 1)
-        self.assertGreater(saved["last_error_notified_at"], 0)
+        self.assertEqual(saved["last_error_notified_at"], 0)
 
     @patch("grade_monitor.__main__.save_status")
     @patch("grade_monitor.__main__.load_status")
@@ -324,6 +342,76 @@ class AlertDebouncingTests(unittest.TestCase):
         send_alert_mock.return_value = True
         handle_failure(RuntimeError("持续故障"), cfg)
         send_alert_mock.assert_called_once()
+
+    @patch("grade_monitor.__main__.save_status")
+    @patch("grade_monitor.__main__.load_status")
+    @patch("grade_monitor.__main__.send_alert")
+    def test_custom_alert_failure_threshold_is_respected(
+        self,
+        send_alert_mock: MagicMock,
+        load_status_mock: MagicMock,
+        save_status_mock: MagicMock,
+    ) -> None:
+        cfg = {
+            "bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"},
+            "alert_failure_threshold": 3,
+        }
+        send_alert_mock.return_value = True
+
+        # 2nd failure with threshold=3: still suppressed
+        load_status_mock.return_value = {
+            "status": "UNHEALTHY",
+            "last_error_notified_at": 0,
+            "consecutive_failures": 1,
+        }
+        handle_failure(RuntimeError("网络波动"), cfg)
+        send_alert_mock.assert_not_called()
+
+        # 3rd failure with threshold=3: sends alert
+        load_status_mock.return_value = save_status_mock.call_args[0][0]
+        handle_failure(RuntimeError("网络波动"), cfg)
+        send_alert_mock.assert_called_once()
+
+    def test_fetch_grades_wraps_repeated_session_expired(self) -> None:
+        client = MagicMock()
+        client.fetch_all_grades.side_effect = [
+            SessionExpired("HTTP 302"),
+            SessionExpired("non-JSON response"),
+        ]
+        client.login.return_value = True
+
+        with self.assertRaisesRegex(SessionExpired, "重新登录后会话仍无效"):
+            _fetch_grades(client)
+
+    @patch("grade_monitor.__main__.log")
+    @patch("grade_monitor.__main__.handle_failure")
+    @patch("grade_monitor.__main__.run_once")
+    @patch("grade_monitor.__main__.instance_lock")
+    @patch("grade_monitor.__main__.load_config")
+    @patch("grade_monitor.__main__.configure_logging")
+    def test_session_expired_is_logged_as_expected_error_without_traceback(
+        self,
+        _configure_logging: MagicMock,
+        load_config_mock: MagicMock,
+        _instance_lock: MagicMock,
+        run_once_mock: MagicMock,
+        handle_failure_mock: MagicMock,
+        log_mock: MagicMock,
+    ) -> None:
+        load_config_mock.return_value = {
+            "jwxt": {"username": "user", "password": "pwd"},
+            "bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score", "sound": "bell"},
+            "interval_minutes": 20,
+        }
+        err = SessionExpired("重新登录后会话仍无效 (non-JSON response)")
+        run_once_mock.side_effect = err
+
+        exit_code = main()
+
+        self.assertEqual(exit_code, 1)
+        log_mock.error.assert_called_once_with("%s", err)
+        log_mock.exception.assert_not_called()
+        handle_failure_mock.assert_called_once_with(err, load_config_mock.return_value)
 
 
 if __name__ == "__main__":

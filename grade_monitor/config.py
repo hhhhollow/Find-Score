@@ -10,6 +10,7 @@ from .storage import CONFIG_FILE
 
 DEFAULT_INTERVAL_MINUTES = 20
 DEFAULT_ALERT_COOLDOWN_HOURS = 6.0
+DEFAULT_ALERT_FAILURE_THRESHOLD = 2
 
 
 class JwxtConfig(TypedDict):
@@ -29,6 +30,7 @@ class AppConfig(TypedDict):
     bark: BarkConfig
     interval_minutes: int
     alert_cooldown_hours: NotRequired[float]
+    alert_failure_threshold: NotRequired[int]
 
 
 class ConfigError(ValueError):
@@ -128,6 +130,8 @@ def load_config(path: Path = CONFIG_FILE) -> AppConfig:
 
     cooldown_raw = raw.get("alert_cooldown_hours", DEFAULT_ALERT_COOLDOWN_HOURS)
     alert_cooldown = _positive_float(cooldown_raw, "alert_cooldown_hours")
+    threshold_raw = raw.get("alert_failure_threshold", DEFAULT_ALERT_FAILURE_THRESHOLD)
+    alert_failure_threshold = _positive_int(threshold_raw, "alert_failure_threshold")
 
     return {
         "jwxt": {
@@ -145,4 +149,5 @@ def load_config(path: Path = CONFIG_FILE) -> AppConfig:
             "interval_minutes",
         ),
         "alert_cooldown_hours": alert_cooldown,
+        "alert_failure_threshold": alert_failure_threshold,
     }

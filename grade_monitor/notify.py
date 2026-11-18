@@ -35,7 +35,7 @@ def send_bark(
             response = requests.post(
                 url,
                 json=payload,
-                timeout=15,
+                timeout=(5.0, 8.0),
                 allow_redirects=False,
             )
             if 200 <= response.status_code < 300:
