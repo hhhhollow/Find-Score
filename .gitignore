@@ -2,6 +2,7 @@ config.json
 grades_cache.json
 cookies.json
 status.json
+ca_intermediates.pem
 .grade_monitor.lock
 *.log
 *.log.*

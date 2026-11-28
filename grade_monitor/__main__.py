@@ -10,7 +10,9 @@ import sys
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
+from typing import Literal
 
 from requests import RequestException
 
@@ -71,14 +73,30 @@ class LockContentionError(RuntimeError):
     """Raised when another instance of Find-Score is already running."""
 
 
+@dataclass(frozen=True)
+class CheckReport:
+    status: Literal["initialized", "unchanged", "changed"]
+    summary: str
+    total_courses: int
+    weighted_average: float | None
+    changed_count: int = 0
+
+
 @contextmanager
-def instance_lock() -> Iterator[None]:
+def instance_lock(wait_seconds: float = 0.0) -> Iterator[None]:
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOCK_FILE, "w", encoding="utf-8") as file:
-        try:
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise LockContentionError("已有 Find-Score 查询正在运行") from error
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    with open(LOCK_FILE, "a+", encoding="utf-8") as file:
+        while True:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if time.monotonic() >= deadline:
+                    raise LockContentionError("已有 Find-Score 查询正在运行") from error
+                time.sleep(0.3)
+        file.seek(0)
+        file.truncate()
         file.write(str(os.getpid()))
         file.flush()
         yield
@@ -357,7 +375,7 @@ def _send(cfg: AppConfig, text: str, title: str) -> bool:
     )
 
 
-def run_once(cfg: AppConfig | None = None) -> bool:
+def check_once(cfg: AppConfig | None = None, *, notify_always: bool = False) -> CheckReport:
     if cfg is None:
         cfg = load_config()
     jwxt = cfg["jwxt"]
@@ -372,6 +390,7 @@ def run_once(cfg: AppConfig | None = None) -> bool:
 
         new_snapshot = _snapshot(grades)
         old_snapshot = load_cache()
+        average = _weighted_average(grades)
 
         if old_snapshot is None:
             if not _send(
@@ -382,7 +401,12 @@ def run_once(cfg: AppConfig | None = None) -> bool:
                 raise RuntimeError("Bark 初始化通知失败")
             atomic_write_json(CACHE_FILE, new_snapshot)
             log.info("初始化完成，共 %d 门课程", len(grades))
-            return True
+            return CheckReport(
+                status="initialized",
+                summary=f"✅ 成绩监控已初始化，已缓存 {len(grades)} 门课程。",
+                total_courses=len(grades),
+                weighted_average=average,
+            )
 
         new_grades: list[Grade] = []
         updated_grades: list[tuple[Grade, str]] = []
@@ -395,8 +419,18 @@ def run_once(cfg: AppConfig | None = None) -> bool:
                 updated_grades.append((grade, old_snapshot[key]))
 
         if not new_grades and not updated_grades:
+            avg_suffix = f"，总加权 {average:.2f}" if average is not None else ""
+            summary = f"✅ 查询完成，暂无新成绩（共 {len(grades)} 门{avg_suffix}）"
             log.info("没有成绩变化")
-            return True
+            if notify_always and not _send(cfg, summary, "Find-Score 查询完成"):
+                log.warning("手动查询回执通知发送失败 (Bark)")
+                summary += "（⚠️ Bark 推送失败）"
+            return CheckReport(
+                status="unchanged",
+                summary=summary,
+                total_courses=len(grades),
+                weighted_average=average,
+            )
 
         entry_year = _parse_entry_year(jwxt["username"])
         sections: list[str] = []
@@ -420,19 +454,31 @@ def run_once(cfg: AppConfig | None = None) -> bool:
                 )
             )
 
-        average = _weighted_average(grades)
         if average is not None:
             sections.append(f"📊 总加权平均分：{average:.2f}")
 
-        if not _send(cfg, "\n\n".join(sections), "🎓 成绩提醒"):
+        body = "\n\n".join(sections)
+        if not _send(cfg, body, "🎓 成绩提醒"):
             raise RuntimeError("Bark 通知失败；缓存未更新，下次会重试")
 
         atomic_write_json(CACHE_FILE, old_snapshot | new_snapshot)
-        log.info("已发送 %d 条成绩变化", len(new_grades) + len(updated_grades))
-        return True
+        changed_count = len(new_grades) + len(updated_grades)
+        log.info("已发送 %d 条成绩变化", changed_count)
+        return CheckReport(
+            status="changed",
+            summary=body,
+            total_courses=len(grades),
+            weighted_average=average,
+            changed_count=changed_count,
+        )
 
 
-def main() -> int:
+def run_once(cfg: AppConfig | None = None) -> bool:
+    check_once(cfg)
+    return True
+
+
+def main(*, manual: bool = False, notify_always: bool = False) -> int:
     os.umask(0o077)
     cfg: AppConfig | None = None
     try:
@@ -440,15 +486,26 @@ def main() -> int:
         cfg = load_config()
     except (ConfigError, OSError) as error:
         log.error("初始化配置失败: %s", error)
+        if manual:
+            print(f"❌ 初始化配置失败：{error}", file=sys.stderr)
         return 1
 
     try:
-        with instance_lock():
-            run_once(cfg)
-            record_success(cfg)
+        lock = instance_lock(wait_seconds=15.0) if manual else instance_lock()
+        with lock:
+            if manual or notify_always:
+                report = check_once(cfg, notify_always=notify_always)
+                record_success(cfg)
+                if manual:
+                    print(report.summary)
+            else:
+                run_once(cfg)
+                record_success(cfg)
             return 0
     except LockContentionError as error:
         log.info("%s，跳过本次执行", error)
+        if manual:
+            print("⏳ 后台正在查询中，请稍后再试")
         return 0
     except (
         ConfigError,
@@ -460,10 +517,20 @@ def main() -> int:
     ) as error:
         log.error("%s", error)
         handle_failure(error, cfg)
+        if manual:
+            if isinstance(error, SsoVerificationRequired):
+                print(
+                    "⚠️ 教务系统触发风控验证，请在电脑端重新导入 Cookie",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"❌ 查询失败：{error}", file=sys.stderr)
         return 1
     except Exception as error:
         log.exception("查询失败")
         handle_failure(error, cfg)
+        if manual:
+            print(f"❌ 查询异常：{error}", file=sys.stderr)
         return 1
 
 

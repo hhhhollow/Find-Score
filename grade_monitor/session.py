@@ -1,21 +1,27 @@
 """BISTU SSO login and grade API access."""
 
 import json
+import logging
 import ssl
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypedDict
 
-import certifi
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from urllib3.util.ssl_ import create_urllib3_context
 
 from .crypto import encrypt_sm2
 from .storage import atomic_write_json
+from .tls import (
+    build_ssl_context,
+    discover_missing_intermediates,
+    is_missing_issuer_ssl_error,
+)
+
+log = logging.getLogger("find-score")
 
 SSO_HOST = "https://sso.bistu.edu.cn"
 SSO_LOGIN_URL = f"{SSO_HOST}/login"
@@ -39,38 +45,6 @@ READ_TIMEOUT = 10.0
 REQUEST_TIMEOUT: tuple[float, float] = (CONNECT_TIMEOUT, READ_TIMEOUT)
 AUTH_TIMEOUT: tuple[float, float] = (CONNECT_TIMEOUT, 15.0)
 _TRANSIENT_STATUSES = {502, 503, 504}
-
-# jwxt.bistu.edu.cn omits the intermediate CA (GlobalSign RSA OV SSL CA 2018)
-# in its TLS handshake. Including it alongside certifi roots allows strict
-# certificate chain verification to succeed.
-_BISTU_INTERMEDIATE_CA_PEM = """\
------BEGIN CERTIFICATE-----
-MIIETjCCAzagAwIBAgINAe5fIh38YjvUMzqFVzANBgkqhkiG9w0BAQsFADBMMSAw
-HgYDVQQLExdHbG9iYWxTaWduIFJvb3QgQ0EgLSBSMzETMBEGA1UEChMKR2xvYmFs
-U2lnbjETMBEGA1UEAxMKR2xvYmFsU2lnbjAeFw0xODExMjEwMDAwMDBaFw0yODEx
-MjEwMDAwMDBaMFAxCzAJBgNVBAYTAkJFMRkwFwYDVQQKExBHbG9iYWxTaWduIG52
-LXNhMSYwJAYDVQQDEx1HbG9iYWxTaWduIFJTQSBPViBTU0wgQ0EgMjAxODCCASIw
-DQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKdaydUMGCEAI9WXD+uu3Vxoa2uP
-UGATeoHLl+6OimGUSyZ59gSnKvuk2la77qCk8HuKf1UfR5NhDW5xUTolJAgvjOH3
-idaSz6+zpz8w7bXfIa7+9UQX/dhj2S/TgVprX9NHsKzyqzskeU8fxy7quRU6fBhM
-abO1IFkJXinDY+YuRluqlJBJDrnw9UqhCS98NE3QvADFBlV5Bs6i0BDxSEPouVq1
-lVW9MdIbPYa+oewNEtssmSStR8JvA+Z6cLVwzM0nLKWMjsIYPJLJLnNvBhBWk0Cq
-o8VS++XFBdZpaFwGue5RieGKDkFNm5KQConpFmvv73W+eka440eKHRwup08CAwEA
-AaOCASkwggElMA4GA1UdDwEB/wQEAwIBhjASBgNVHRMBAf8ECDAGAQH/AgEAMB0G
-A1UdDgQWBBT473/yzXhnqN5vjySNiPGHAwKz6zAfBgNVHSMEGDAWgBSP8Et/qC5F
-JK5NUPpjmove4t0bvDA+BggrBgEFBQcBAQQyMDAwLgYIKwYBBQUHMAGGImh0dHA6
-Ly9vY3NwMi5nbG9iYWxzaWduLmNvbS9yb290cjMwNgYDVR0fBC8wLTAroCmgJ4Yl
-aHR0cDovL2NybC5nbG9iYWxzaWduLmNvbS9yb290LXIzLmNybDBHBgNVHSAEQDA+
-MDwGBFUdIAAwNDAyBggrBgEFBQcCARYmaHR0cHM6Ly93d3cuZ2xvYmFsc2lnbi5j
-b20vcmVwb3NpdG9yeS8wDQYJKoZIhvcNAQELBQADggEBAJmQyC1fQorUC2bbmANz
-EdSIhlIoU4r7rd/9c446ZwTbw1MUcBQJfMPg+NccmBqixD7b6QDjynCy8SIwIVbb
-0615XoFYC20UgDX1b10d65pHBf9ZjQCxQNqQmJYaumxtf4z1s4DfjGRzNpZ5eWl0
-6r/4ngGPoJVpjemEuunl1Ig423g7mNA2eymw0lIYkN5SQwCuaifIFJ6GlazhgDEw
-fpolu4usBCOmmQDo8dIm7A9+O4orkjgTHY+GzYZSR+Y0fFukAj6KYXwidlNalFMz
-hriSqHKvoflShx8xpfywgVcvzfTO3PYkz6fiNJBonf6q8amaEsybwMbDqKWwIX7e
-SPY=
------END CERTIFICATE-----
-"""
 
 
 class Grade(TypedDict, total=False):
@@ -117,18 +91,16 @@ def _text(value: object, default: str = "") -> str:
     return result if result else default
 
 
-def _build_ssl_context() -> ssl.SSLContext:
-    context = create_urllib3_context()
-    context.load_verify_locations(cafile=certifi.where())
-    context.load_verify_locations(cadata=_BISTU_INTERMEDIATE_CA_PEM)
-    return context
+def _build_ssl_context(extra_pems: Sequence[str] = ()) -> ssl.SSLContext:
+    return build_ssl_context(extra_pems=extra_pems)
 
 
 class _BistuHTTPAdapter(HTTPAdapter):
-    """HTTPAdapter that supplies the missing BISTU intermediate CA certificate."""
+    """HTTPAdapter with strict TLS verification and automatic AIA chain recovery."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._ssl_context = _build_ssl_context()
+        self._aia_attempted: set[tuple[str, int]] = set()
         super().__init__(*args, **kwargs)
 
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> Any:
@@ -139,6 +111,62 @@ class _BistuHTTPAdapter(HTTPAdapter):
         kwargs["ssl_context"] = self._ssl_context
         return super().proxy_manager_for(*args, **kwargs)
 
+    def _refresh_missing_intermediates(self, host: str, port: int) -> bool:
+        key = (host.lower(), port)
+        if key in self._aia_attempted:
+            return False
+        self._aia_attempted.add(key)
+
+        pems = discover_missing_intermediates(host, port)
+        if not pems:
+            return False
+
+        self._ssl_context = _build_ssl_context(extra_pems=pems)
+        self.poolmanager.connection_pool_kw["ssl_context"] = self._ssl_context
+        self.poolmanager.clear()
+        for proxy_pool in self.proxy_manager.values():
+            proxy_pool.connection_pool_kw["ssl_context"] = self._ssl_context
+            proxy_pool.clear()
+        log.info("已通过 AIA 自动补全并缓存 %s 的中间证书 (%d 张)", host, len(pems))
+        return True
+
+    def send(
+        self,
+        request: requests.PreparedRequest,
+        stream: bool = False,
+        timeout: Any = None,
+        verify: bool | str = True,
+        cert: Any = None,
+        proxies: dict[str, str] | None = None,
+    ) -> requests.Response:
+        try:
+            return super().send(
+                request,
+                stream=stream,
+                timeout=timeout,
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+            )
+        except requests.exceptions.SSLError as error:
+            if verify is not True or not is_missing_issuer_ssl_error(error):
+                raise
+            parsed = urllib.parse.urlsplit(request.url or "")
+            host = parsed.hostname
+            port = parsed.port or 443
+            if parsed.scheme.lower() != "https" or not host:
+                raise
+            if not self._refresh_missing_intermediates(host, port):
+                raise
+            return super().send(
+                request,
+                stream=stream,
+                timeout=timeout,
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+            )
+
 
 def _build_session() -> requests.Session:
     """Build a session that automatically retries GET requests only.
@@ -147,6 +175,7 @@ def _build_session() -> requests.Session:
     Read-only grade POST requests have their own explicit retry loop below.
     """
     session = requests.Session()
+    session.trust_env = False
     retry = Retry(
         total=2,
         connect=2,

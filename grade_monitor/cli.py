@@ -280,7 +280,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {_version()}")
 
     subparsers = parser.add_subparsers(dest="command")
-    subparsers.add_parser("check", help="立即查询一次成绩")
+    check_parser = subparsers.add_parser("check", help="立即查询一次成绩")
+    check_parser.add_argument(
+        "--manual",
+        action="store_true",
+        help="手动查询模式：输出简洁结果摘要并短暂等待并发锁",
+    )
+    check_parser.add_argument(
+        "--notify-always",
+        action="store_true",
+        help="无成绩变化时也发送 Bark 回执通知",
+    )
     for action in _SERVICE_ACTIONS:
         subparsers.add_parser(action, help=f"后台任务: {action}")
 
@@ -314,7 +324,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command in (None, "check"):
+    if args.command is None:
+        return check_main()
+    if args.command == "check":
+        if args.manual or args.notify_always:
+            return check_main(manual=args.manual, notify_always=args.notify_always)
         return check_main()
     if args.command in _SERVICE_ACTIONS:
         return service_main([args.command])

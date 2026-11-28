@@ -21,6 +21,15 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cli.main(["check"]), 0)
         check.assert_called_once_with()
 
+    def test_check_command_passes_manual_and_notify_flags(self) -> None:
+        with patch.object(cli, "check_main", return_value=0) as check:
+            self.assertEqual(cli.main(["check", "--manual"]), 0)
+        check.assert_called_once_with(manual=True, notify_always=False)
+
+        with patch.object(cli, "check_main", return_value=0) as check:
+            self.assertEqual(cli.main(["check", "--manual", "--notify-always"]), 0)
+        check.assert_called_once_with(manual=True, notify_always=True)
+
     def test_service_commands_are_routed(self) -> None:
         for action in ("start", "stop", "restart", "status", "render"):
             with self.subTest(action=action):

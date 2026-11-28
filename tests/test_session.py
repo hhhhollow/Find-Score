@@ -1,9 +1,11 @@
 import json
+import ssl
 import unittest
 import urllib.parse
 from unittest.mock import Mock, patch
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from grade_monitor.session import (
     GRADE_PAGE_SIZE,
@@ -256,10 +258,80 @@ class SessionResponseTests(unittest.TestCase):
     def test_session_adapter_configures_ssl_context(self) -> None:
         session = _build_session()
         try:
+            self.assertFalse(session.trust_env)
             adapter = session.get_adapter("https://")
             self.assertIsNotNone(getattr(adapter, "_ssl_context", None))
         finally:
             session.close()
+
+    def test_adapter_recovers_from_missing_issuer_via_aia_and_retries_once(self) -> None:
+        session = _build_session()
+        self.addCleanup(session.close)
+        adapter = session.get_adapter("https://")
+        request = requests.Request("POST", "https://jwxt.bistu.edu.cn/test").prepare()
+
+        missing_cert_err = ssl.SSLCertVerificationError(
+            1,
+            "certificate verify failed: unable to get local issuer certificate",
+        )
+        missing_cert_err.verify_code = 20
+        ssl_error = requests.exceptions.SSLError(missing_cert_err)
+        ok_response = Mock(status_code=200)
+        new_ctx = Mock()
+
+        with (
+            patch.object(HTTPAdapter, "send", side_effect=[ssl_error, ok_response]) as super_send,
+            patch(
+                "grade_monitor.session.discover_missing_intermediates",
+                return_value=["-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----"],
+            ) as discover,
+            patch("grade_monitor.session._build_ssl_context", return_value=new_ctx),
+            patch.object(adapter.poolmanager, "clear") as clear_pool,
+        ):
+            resp = adapter.send(request)
+
+        self.assertIs(resp, ok_response)
+        self.assertEqual(super_send.call_count, 2)
+        discover.assert_called_once_with("jwxt.bistu.edu.cn", 443)
+        clear_pool.assert_called_once()
+        self.assertIs(adapter._ssl_context, new_ctx)
+
+    def test_adapter_does_not_loop_or_chase_non_issuer_ssl_errors(self) -> None:
+        session = _build_session()
+        self.addCleanup(session.close)
+        adapter = session.get_adapter("https://")
+        request = requests.Request("GET", "https://jwxt.bistu.edu.cn/test").prepare()
+
+        expired_err = ssl.SSLCertVerificationError(1, "certificate has expired")
+        expired_err.verify_code = 10
+        with (
+            patch.object(
+                HTTPAdapter,
+                "send",
+                side_effect=requests.exceptions.SSLError(expired_err),
+            ),
+            patch("grade_monitor.session.discover_missing_intermediates") as discover,
+            self.assertRaises(requests.exceptions.SSLError),
+        ):
+            adapter.send(request)
+        discover.assert_not_called()
+
+        missing_err = ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+        missing_err.verify_code = 20
+        with (
+            patch.object(
+                HTTPAdapter,
+                "send",
+                side_effect=requests.exceptions.SSLError(missing_err),
+            ),
+            patch(
+                "grade_monitor.session.discover_missing_intermediates",
+                return_value=[],
+            ) as discover,
+            self.assertRaises(requests.exceptions.SSLError),
+        ):
+            adapter.send(request)
+        discover.assert_called_once_with("jwxt.bistu.edu.cn", 443)
 
     def test_login_uses_valid_tgc_without_password_submission(self) -> None:
         client = JwxtSession("2024012345", "secret")

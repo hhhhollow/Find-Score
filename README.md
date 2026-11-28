@@ -72,6 +72,18 @@ uv run find-score --help
 uv run find-score check
 ```
 
+手动立即查询并向标准输出打印结果摘要（适合通过 SSH / iOS 快捷指令一键触发）：
+
+```bash
+uv run find-score check --manual
+```
+
+如果希望在无新成绩时也发送一条 Bark 回执通知，可加上 `--notify-always`：
+
+```bash
+uv run find-score check --manual --notify-always
+```
+
 为兼容原来的用法，直接执行下面的命令仍然等价于 `check`：
 
 ```bash
@@ -194,6 +206,7 @@ uv run find-score config
 config.json          配置
 cookies.json         CAS cookies
 grades_cache.json    上一次成绩快照
+ca_intermediates.pem 自动通过 AIA 校验并缓存的中间 CA 证书
 grade_monitor.log    应用日志
 launchd.stderr.log   launchd 标准错误日志
 .grade_monitor.lock  防止查询任务重叠运行
@@ -213,6 +226,7 @@ grade_monitor/
 ├── __main__.py   单次查询、成绩比较、格式化、缓存
 ├── config.py     单用户配置
 ├── session.py    CAS 登录与成绩 API
+├── tls.py        严格 TLS 校验与自动 AIA 中间证书补全
 ├── notify.py     Bark 推送
 ├── service.py    macOS launchd 管理
 ├── storage.py    运行时路径与原子 JSON 写入

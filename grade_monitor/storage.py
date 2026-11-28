@@ -25,6 +25,7 @@ COOKIES_FILE = BASE_DIR / "cookies.json"
 STATUS_FILE = BASE_DIR / "status.json"
 LOG_FILE = BASE_DIR / "grade_monitor.log"
 LOCK_FILE = BASE_DIR / ".grade_monitor.lock"
+CA_CACHE_FILE = BASE_DIR / "ca_intermediates.pem"
 
 
 def load_status() -> dict[str, Any]:
@@ -43,12 +44,12 @@ def save_status(status: Any) -> None:
 
 
 
-def atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
+def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump(data, file, ensure_ascii=False, indent=2)
+            file.write(content)
             file.flush()
             os.fsync(file.fileno())
         os.chmod(temp_path, mode)
@@ -58,3 +59,11 @@ def atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
             os.unlink(temp_path)
         except OSError:
             pass
+
+
+def atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
+    atomic_write_text(
+        path,
+        json.dumps(data, ensure_ascii=False, indent=2),
+        mode=mode,
+    )

@@ -30,25 +30,27 @@ def send_bark(
     if icon:
         payload["icon"] = icon
 
-    for attempt in range(max(1, retries)):
-        try:
-            response = requests.post(
-                url,
-                json=payload,
-                timeout=(5.0, 8.0),
-                allow_redirects=False,
-            )
-            if 200 <= response.status_code < 300:
-                result = response.json()
-                if isinstance(result, dict) and result.get("code") == 200:
-                    return True
-            if 300 <= response.status_code < 500:
-                return False
-        except (requests.RequestException, ValueError):
-            pass
+    with requests.Session() as session:
+        session.trust_env = False
+        for attempt in range(max(1, retries)):
+            try:
+                response = session.post(
+                    url,
+                    json=payload,
+                    timeout=(5.0, 8.0),
+                    allow_redirects=False,
+                )
+                if 200 <= response.status_code < 300:
+                    result = response.json()
+                    if isinstance(result, dict) and result.get("code") == 200:
+                        return True
+                if 300 <= response.status_code < 500:
+                    return False
+            except (requests.RequestException, ValueError):
+                pass
 
-        if attempt + 1 < retries:
-            time.sleep(2**attempt)
+            if attempt + 1 < retries:
+                time.sleep(2**attempt)
 
     return False
 
