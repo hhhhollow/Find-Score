@@ -13,7 +13,13 @@ from .__main__ import main as check_main
 from .config import ConfigError, load_config
 from .notify import send_bark
 from .service import main as service_main
-from .session import _build_session
+from .session import (
+    JWXT_HOST,
+    TRUSTED_DOMAIN,
+    _build_session,
+    normalize_cookie_domain,
+    set_secure_cookie,
+)
 from .storage import CONFIG_FILE, COOKIES_FILE, LOG_FILE, atomic_write_json, load_status
 
 _SERVICE_ACTIONS = ("start", "stop", "restart", "status", "render")
@@ -107,6 +113,21 @@ def _test_notify() -> int:
         return 1
 
 
+def _cookie_entry(name: object, value: object, domain: object = JWXT_HOST, path: object = "/") -> dict[str, str]:
+    cookie_name = str(name).strip()
+    if not cookie_name:
+        raise ValueError("Cookie 名称不能为空")
+    cookie_domain = normalize_cookie_domain(domain)
+    if cookie_domain is None:
+        raise ValueError(f"Cookie {cookie_name} 的 domain 必须属于 {TRUSTED_DOMAIN}（当前: {domain!r}）")
+    return {
+        "name": cookie_name,
+        "value": str(value),
+        "domain": cookie_domain,
+        "path": str(path or "/"),
+    }
+
+
 def _parse_cookie_input(raw: str) -> list[dict[str, str]]:
     raw = raw.strip()
     if not raw:
@@ -120,25 +141,17 @@ def _parse_cookie_input(raw: str) -> list[dict[str, str]]:
                 for item in data:
                     if isinstance(item, dict) and "name" in item and "value" in item:
                         result.append(
-                            {
-                                "name": str(item["name"]),
-                                "value": str(item["value"]),
-                                "domain": str(item.get("domain", "jwxt.bistu.edu.cn")),
-                                "path": str(item.get("path", "/")),
-                            }
+                            _cookie_entry(
+                                item["name"],
+                                item["value"],
+                                item.get("domain", JWXT_HOST),
+                                item.get("path", "/"),
+                            )
                         )
                 if result:
                     return result
             elif isinstance(data, dict):
-                return [
-                    {
-                        "name": str(k),
-                        "value": str(v),
-                        "domain": "jwxt.bistu.edu.cn",
-                        "path": "/",
-                    }
-                    for k, v in data.items()
-                ]
+                return [_cookie_entry(k, v) for k, v in data.items()]
         except json.JSONDecodeError:
             pass
 
@@ -148,14 +161,7 @@ def _parse_cookie_input(raw: str) -> list[dict[str, str]]:
         if not part or "=" not in part:
             continue
         key, val = part.split("=", 1)
-        result.append(
-            {
-                "name": key.strip(),
-                "value": val.strip(),
-                "domain": "jwxt.bistu.edu.cn",
-                "path": "/",
-            }
-        )
+        result.append(_cookie_entry(key, val.strip()))
     if not result:
         raise ValueError("未能解析出任何有效 Cookie，请检查格式")
     return result
@@ -165,12 +171,10 @@ def _verify_cookies(cookies_list: list[dict[str, str]], retries: int = 2) -> boo
     s = _build_session()
     try:
         for c in cookies_list:
-            s.cookies.set(
-                c["name"],
-                c["value"],
-                domain=c.get("domain", "jwxt.bistu.edu.cn"),
-                path=c.get("path", "/"),
-            )
+            domain = normalize_cookie_domain(c.get("domain", JWXT_HOST))
+            if domain is None:
+                return False
+            set_secure_cookie(s.cookies, c["name"], c["value"], domain, c.get("path", "/"))
         s.headers.update(
             {
                 "User-Agent": (
@@ -206,7 +210,28 @@ def _verify_cookies(cookies_list: list[dict[str, str]], retries: int = 2) -> boo
         s.close()
 
 
+def _read_cookie_input() -> str | None:
+    """Read cookies from an interactive prompt or a pipe, never from argv."""
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    print("请粘贴浏览器中的教务系统 Cookie（支持 JSON 数组或 'k1=v1; k2=v2' 格式）：")
+    try:
+        return input()
+    except (EOFError, KeyboardInterrupt):
+        print("\n已取消输入。")
+        return None
+
+
 def _handle_cookie(args: argparse.Namespace) -> int:
+    if getattr(args, "raw_cookie", None):
+        print(
+            "❌ 出于安全考虑不再支持在命令行参数中传入 Cookie（会留在 shell 历史和进程列表中）。\n"
+            "   请执行 `find-score cookie -i` 后粘贴，或 `pbpaste | find-score cookie -i`。\n"
+            "   建议从 shell 历史中删除刚才的命令。",
+            file=sys.stderr,
+        )
+        return 2
+
     if getattr(args, "clear", False):
         if COOKIES_FILE.exists():
             COOKIES_FILE.unlink()
@@ -215,15 +240,10 @@ def _handle_cookie(args: argparse.Namespace) -> int:
             print(f"本地 Cookie 文件不存在: {COOKIES_FILE}")
         return 0
 
-    if getattr(args, "import_cookie", False) or getattr(args, "raw_cookie", None):
-        raw = getattr(args, "raw_cookie", None)
-        if not raw:
-            print("请输入浏览器中的教务系统 Cookie（支持 JSON 数组或 'k1=v1; k2=v2' 格式）：")
-            try:
-                raw = input().strip()
-            except (EOFError, KeyboardInterrupt):
-                print("\n已取消输入。")
-                return 1
+    if getattr(args, "import_cookie", False):
+        raw = _read_cookie_input()
+        if raw is None:
+            return 1
 
         try:
             parsed = _parse_cookie_input(raw)
@@ -304,13 +324,13 @@ def build_parser() -> argparse.ArgumentParser:
         "-i", "--import",
         dest="import_cookie",
         action="store_true",
-        help="导入 Cookie",
+        help="导入 Cookie（交互粘贴，或通过管道输入：pbpaste | find-score cookie -i）",
     )
     cookie_parser.add_argument(
         "raw_cookie",
         nargs="?",
         default=None,
-        help="待导入的 Cookie 字符串（JSON 或 'k=v; ...'）",
+        help=argparse.SUPPRESS,
     )
     cookie_parser.add_argument(
         "--clear",

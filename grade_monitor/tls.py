@@ -32,6 +32,10 @@ from pathlib import Path
 
 import certifi
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import NewConnectionError
 from urllib3.util.ssl_ import create_urllib3_context
 
 from .storage import CA_CACHE_FILE, atomic_write_text
@@ -424,10 +428,64 @@ def _is_safe_aia_url(url: str) -> bool:
     return all(_is_global_ip(str(info[4][0])) for info in infos)
 
 
+class _GlobalPeerMixin:
+    """Re-check the *connected* peer address to defeat DNS-rebinding TOCTOU.
+
+    ``_is_safe_aia_url`` resolves the hostname before the request, but urllib3
+    resolves it again when connecting. Validating ``getpeername()`` on the real
+    socket guarantees we never talk to loopback/private/link-local addresses.
+    """
+
+    def _new_conn(self) -> socket.socket:
+        sock = super()._new_conn()  # type: ignore[misc]
+        try:
+            peer_ip = str(sock.getpeername()[0])
+        except OSError:
+            sock.close()
+            raise
+        if not _is_global_ip(peer_ip):
+            sock.close()
+            raise NewConnectionError(self, f"AIA 地址解析到非公网 IP，已拒绝: {peer_ip}")  # type: ignore[arg-type]
+        return sock
+
+
+class _GlobalHTTPConnection(_GlobalPeerMixin, HTTPConnection):
+    pass
+
+
+class _GlobalHTTPSConnection(_GlobalPeerMixin, HTTPSConnection):
+    pass
+
+
+class _GlobalHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = _GlobalHTTPConnection  # pyright: ignore[reportAssignmentType]
+
+
+class _GlobalHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _GlobalHTTPSConnection  # pyright: ignore[reportAssignmentType]
+
+
+class _GlobalOnlyAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args: object, **kwargs: object) -> None:
+        super().init_poolmanager(*args, **kwargs)  # type: ignore[arg-type]
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _GlobalHTTPConnectionPool,
+            "https": _GlobalHTTPSConnectionPool,
+        }
+
+
+def _aia_session() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False
+    adapter = _GlobalOnlyAdapter(max_retries=0)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
 def _fetch_aia_payload(url: str, *, max_redirects: int = MAX_AIA_REDIRECTS) -> bytes | None:
     current_url = url
-    with requests.Session() as session:
-        session.trust_env = False
+    with _aia_session() as session:
         for _ in range(max_redirects + 1):
             if not _is_safe_aia_url(current_url):
                 return None

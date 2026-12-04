@@ -122,6 +122,17 @@ class CoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigError, "bark.server"):
                 load_config(path)
 
+    def test_plain_http_bark_server_is_rejected(self) -> None:
+        raw = {
+            "jwxt": {"username": "2024012345", "password": "secret"},
+            "bark": {"key": "abc", "server": "http://api.day.app"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "https"):
+                load_config(path)
+
     @patch("grade_monitor.__main__._send")
     @patch("grade_monitor.__main__.atomic_write_json")
     @patch("grade_monitor.__main__.load_cache")

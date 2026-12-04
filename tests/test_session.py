@@ -1,7 +1,9 @@
 import json
 import ssl
+import tempfile
 import unittest
 import urllib.parse
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import requests
@@ -14,7 +16,10 @@ from grade_monitor.session import (
     JwxtSession,
     SsoLoginError,
     SsoVerificationRequired,
+    UntrustedUrlError,
     _build_session,
+    is_trusted_url,
+    redact_ticket,
 )
 
 
@@ -391,6 +396,118 @@ class SessionResponseTests(unittest.TestCase):
             consume.assert_called_once_with(
                 "https://jwxt.bistu.edu.cn/casLogin.do?ticket=ST-456"
             )
+
+
+class SessionSecurityTests(unittest.TestCase):
+    def test_trusted_url_requires_https_bistu_host(self) -> None:
+        self.assertTrue(is_trusted_url("https://jwxt.bistu.edu.cn/x"))
+        self.assertTrue(is_trusted_url("https://sso.bistu.edu.cn:443/login"))
+        for url in (
+            "http://jwxt.bistu.edu.cn/x",
+            "https://evil.com/?u=https://jwxt.bistu.edu.cn",
+            "https://bistu.edu.cn.evil.com/",
+            "https://notbistu.edu.cn/",
+            "https://jwxt.bistu.edu.cn:8443/",
+            "https://user@jwxt.bistu.edu.cn/",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(is_trusted_url(url))
+
+    def test_session_refuses_plain_http_and_foreign_hosts(self) -> None:
+        session = _build_session()
+        self.addCleanup(session.close)
+        with patch.object(HTTPAdapter, "send") as network:
+            with self.assertRaises(UntrustedUrlError):
+                session.get("http://sso.bistu.edu.cn/login?ticket=ST-secret")
+            with self.assertRaises(UntrustedUrlError):
+                session.get("https://evil.example.com/")
+        network.assert_not_called()
+
+    def test_loaded_cookies_are_secure_and_domain_restricted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cookies.json"
+            path.write_text(
+                json.dumps(
+                    [
+                        {"name": "TGC", "value": "t", "domain": ".sso.bistu.edu.cn", "path": "/"},
+                        {"name": "EMPTY", "value": "e", "domain": "", "path": "/"},
+                        {"name": "EVIL", "value": "v", "domain": "evil.com", "path": "/"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            client = JwxtSession("2024012345", "secret", path)
+            self.addCleanup(client.close)
+
+            cookies = {cookie.name: cookie for cookie in client.session.cookies}
+            self.assertEqual(set(cookies), {"TGC"})
+            self.assertTrue(cookies["TGC"].secure)
+
+            plain = client.session.prepare_request(
+                requests.Request("GET", "http://sso.bistu.edu.cn/login")
+            )
+            self.assertIsNone(plain.headers.get("Cookie"))
+
+            client._save_cookies()
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual([item["name"] for item in saved], ["TGC"])
+            self.assertTrue(saved[0]["secure"])
+
+    def test_consume_ticket_rejects_foreign_service_url(self) -> None:
+        client = object.__new__(JwxtSession)
+        client.session = Mock()
+        with self.assertRaises(SsoLoginError):
+            client._consume_ticket("https://evil.com/?x=https://jwxt.bistu.edu.cn&ticket=ST-1")
+        with self.assertRaises(SsoLoginError):
+            client._consume_ticket("http://jwxt.bistu.edu.cn/casLogin.do?ticket=ST-1")
+        client.session.get.assert_not_called()
+
+    def test_consume_ticket_accepts_relative_sso_service_url(self) -> None:
+        client = object.__new__(JwxtSession)
+        client.session = Mock()
+        client.session.get.return_value = Mock(
+            status_code=200,
+            url="https://jwxt.bistu.edu.cn/jwapp/sys/homeapp/index.do",
+        )
+        client._register_app_context = Mock(return_value=True)
+        client._save_cookies = Mock()
+        self.assertTrue(client._consume_ticket("/login?service=https%3A%2F%2Fjwxt.bistu.edu.cn%2F"))
+        self.assertEqual(
+            client.session.get.call_args.args[0],
+            "https://sso.bistu.edu.cn/login?service=https%3A%2F%2Fjwxt.bistu.edu.cn%2F",
+        )
+        client._save_cookies.assert_called_once()
+
+    def test_consume_ticket_rejects_substring_spoofed_final_url(self) -> None:
+        client = object.__new__(JwxtSession)
+        client.session = Mock()
+        client.session.get.return_value = Mock(
+            status_code=200,
+            url="https://sso.bistu.edu.cn/?next=https://jwxt.bistu.edu.cn",
+        )
+        client._register_app_context = Mock(return_value=True)
+        client._save_cookies = Mock()
+        with self.assertRaises(SsoLoginError):
+            client._consume_ticket("https://jwxt.bistu.edu.cn/casLogin.do?ticket=ST-1")
+        client._save_cookies.assert_not_called()
+
+    def test_tgc_login_ignores_redirect_to_foreign_host(self) -> None:
+        client = JwxtSession("2024012345", "secret")
+        self.addCleanup(client.close)
+        client.session.cookies.set("TGC", "TGT", domain=".sso.bistu.edu.cn", path="/", secure=True)
+        redirect = Mock(status_code=302, headers={"Location": "https://evil.com/cb?ticket=ST-1"})
+        with (
+            patch.object(client.session, "get", return_value=redirect),
+            patch.object(client, "_consume_ticket") as consume,
+        ):
+            self.assertFalse(client._try_tgc_login())
+        consume.assert_not_called()
+
+    def test_redact_ticket(self) -> None:
+        self.assertEqual(
+            redact_ticket("404 for url: https://jwxt.bistu.edu.cn/a?ticket=ST-123-abc&x=1"),
+            "404 for url: https://jwxt.bistu.edu.cn/a?ticket=***&x=1",
+        )
 
 
 if __name__ == "__main__":

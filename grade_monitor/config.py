@@ -94,8 +94,8 @@ def _bark_server(value: object) -> str:
         parsed = urlsplit(server)
     except ValueError as error:
         raise ConfigError("bark.server 必须是有效的 http/https URL") from error
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        raise ConfigError("bark.server 必须是有效的 http/https URL")
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ConfigError("bark.server 必须是有效的 https URL（明文 http 会泄露 Bark key 与成绩内容）")
     if parsed.username is not None or parsed.password is not None:
         raise ConfigError("bark.server 不能包含用户名或密码")
     if parsed.query or parsed.fragment:

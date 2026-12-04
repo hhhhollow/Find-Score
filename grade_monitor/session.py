@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import ssl
 import time
 import urllib.parse
@@ -10,7 +11,8 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 import requests
-from requests.adapters import HTTPAdapter
+from requests.adapters import BaseAdapter, HTTPAdapter
+from requests.cookies import RequestsCookieJar
 from urllib3.util.retry import Retry
 
 from .crypto import encrypt_sm2
@@ -28,7 +30,9 @@ SSO_LOGIN_URL = f"{SSO_HOST}/login"
 SSO_RULES_URL = f"{SSO_HOST}/api/reset/rules"
 SSO_SUBMIT_URL = f"{SSO_HOST}/username-password/login"
 
-JWXT_BASE = "https://jwxt.bistu.edu.cn"
+JWXT_HOST = "jwxt.bistu.edu.cn"
+JWXT_BASE = f"https://{JWXT_HOST}"
+TRUSTED_DOMAIN = "bistu.edu.cn"
 JWXT_SERVICE = f"{JWXT_BASE}/jwapp/sys/yjsrzfwapp/bistuLogin/casLogin.do"
 CJZHCXAPP = f"{JWXT_BASE}/jwapp/sys/cjzhcxapp"
 CXWDCJ_URL = f"{CJZHCXAPP}/modules/wdcj/cxwdcj.do"
@@ -95,6 +99,68 @@ def _build_ssl_context(extra_pems: Sequence[str] = ()) -> ssl.SSLContext:
     return build_ssl_context(extra_pems=extra_pems)
 
 
+class UntrustedUrlError(requests.exceptions.InvalidURL):
+    """Refused to send a request to a non-HTTPS or non-BISTU URL."""
+
+
+def _is_trusted_host(host: str | None) -> bool:
+    if not host:
+        return False
+    host = host.lower().rstrip(".")
+    return host == TRUSTED_DOMAIN or host.endswith("." + TRUSTED_DOMAIN)
+
+
+def is_trusted_url(url: str) -> bool:
+    """Only HTTPS URLs on *.bistu.edu.cn (default port) may receive session cookies."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and parsed.username is None
+        and parsed.password is None
+        and port in (None, 443)
+        and _is_trusted_host(parsed.hostname)
+    )
+
+
+def normalize_cookie_domain(domain: object) -> str | None:
+    """Return a cookie domain restricted to bistu.edu.cn, or None if unsafe.
+
+    An empty domain would make http.cookiejar send the cookie to every host.
+    """
+    if not isinstance(domain, str):
+        return None
+    value = domain.strip().lower()
+    if not _is_trusted_host(value.lstrip(".")):
+        return None
+    return value
+
+
+def _is_jwxt_url(url: str) -> bool:
+    return is_trusted_url(url) and urllib.parse.urlsplit(url).hostname == JWXT_HOST
+
+
+_TICKET_RE = re.compile(r"(ticket=)[^&\s'\"]+", re.IGNORECASE)
+
+
+def redact_ticket(text: object) -> str:
+    """Hide one-time CAS tickets from error messages, logs and push notifications."""
+    return _TICKET_RE.sub(r"\1***", str(text))
+
+
+class _RefusePlainHTTPAdapter(BaseAdapter):
+    """Refuse every plain-HTTP request (including redirects) so cookies never leak."""
+
+    def send(self, request: requests.PreparedRequest, *args: Any, **kwargs: Any) -> requests.Response:
+        raise UntrustedUrlError(f"拒绝发送明文 HTTP 请求: {redact_ticket(request.url)}", request=request)
+
+    def close(self) -> None:
+        return None
+
+
 class _BistuHTTPAdapter(HTTPAdapter):
     """HTTPAdapter with strict TLS verification and automatic AIA chain recovery."""
 
@@ -139,6 +205,11 @@ class _BistuHTTPAdapter(HTTPAdapter):
         cert: Any = None,
         proxies: dict[str, str] | None = None,
     ) -> requests.Response:
+        if not is_trusted_url(request.url or ""):
+            raise UntrustedUrlError(
+                f"拒绝向非 BISTU HTTPS 地址发送请求: {redact_ticket(request.url)}",
+                request=request,
+            )
         try:
             return super().send(
                 request,
@@ -187,8 +258,19 @@ def _build_session() -> requests.Session:
     )
     adapter = _BistuHTTPAdapter(max_retries=retry)
     session.mount("https://", adapter)
-    session.mount("http://", adapter)
+    session.mount("http://", _RefusePlainHTTPAdapter())
     return session
+
+
+def set_secure_cookie(
+    jar: RequestsCookieJar,
+    name: str,
+    value: str,
+    domain: str,
+    path: str = "/",
+) -> None:
+    """Store a cookie that is only ever sent over HTTPS."""
+    jar.set(name, value, domain=domain, path=path or "/", secure=True)
 
 
 class JwxtSession:
@@ -230,20 +312,21 @@ class JwxtSession:
                 for cookie in data:
                     if not isinstance(cookie, dict):
                         continue
-                    self.session.cookies.set(
-                        str(cookie.get("name", "")),
+                    name = str(cookie.get("name", ""))
+                    domain = normalize_cookie_domain(cookie.get("domain"))
+                    if not name or domain is None:
+                        log.warning("忽略 domain 不属于 %s 的 Cookie: %s", TRUSTED_DOMAIN, name)
+                        continue
+                    set_secure_cookie(
+                        self.session.cookies,
+                        name,
                         str(cookie.get("value", "")),
-                        domain=str(cookie.get("domain", "")),
-                        path=str(cookie.get("path", "/")),
+                        domain,
+                        str(cookie.get("path") or "/"),
                     )
             elif isinstance(data, dict):
                 for key, val in data.items():
-                    self.session.cookies.set(
-                        str(key),
-                        str(val),
-                        domain="jwxt.bistu.edu.cn",
-                        path="/",
-                    )
+                    set_secure_cookie(self.session.cookies, str(key), str(val), JWXT_HOST)
             else:
                 raise TypeError("cookie 文件必须是数组或字典")
         except (OSError, ValueError, TypeError, KeyError):
@@ -258,8 +341,10 @@ class JwxtSession:
                 "value": cookie.value,
                 "domain": cookie.domain,
                 "path": cookie.path,
+                "secure": True,
             }
             for cookie in self.session.cookies
+            if normalize_cookie_domain(cookie.domain) is not None
         ]
         atomic_write_json(self.cookies_path, data)
 
@@ -400,17 +485,23 @@ class JwxtSession:
             self.session.cookies.clear(domain=domain, path=path, name=name)
 
     def _consume_ticket(self, service_target: str) -> bool:
-        if not service_target.startswith("http"):
-            service_target = urllib.parse.urljoin(SSO_HOST, service_target)
+        service_target = urllib.parse.urljoin(SSO_HOST, service_target)
+        # 密码登录返回的是 SSO 上的相对地址（/login?service=...），随后 302 到教务系统；
+        # 起点只允许 *.bistu.edu.cn 的 HTTPS 地址，终点必须是教务系统。
+        if not is_trusted_url(service_target):
+            raise SsoLoginError("SSO 返回的 service 地址不是 BISTU HTTPS 地址，已拒绝")
 
         try:
             response = self.session.get(service_target, allow_redirects=True, timeout=AUTH_TIMEOUT)
             response.raise_for_status()
         except requests.RequestException as err:
-            raise SsoLoginError(f"消费 SSO Ticket 失败: {err}") from err
+            raise SsoLoginError(f"消费 SSO Ticket 失败: {redact_ticket(err)}") from err
 
-        if JWXT_BASE not in response.url or not self._register_app_context():
-            raise SsoLoginError(f"教务系统会话注册失败 (当前 URL: {response.url})")
+        if not _is_jwxt_url(response.url or "") or not self._register_app_context():
+            final_url = urllib.parse.urlsplit(response.url or "")
+            raise SsoLoginError(
+                f"教务系统会话注册失败 (当前地址: {final_url.scheme}://{final_url.hostname}{final_url.path})"
+            )
 
         self._save_cookies()
         return True
@@ -434,8 +525,8 @@ class JwxtSession:
         if response.status_code not in (301, 302, 303, 307):
             return False
 
-        loc = response.headers.get("Location") or ""
-        if "ticket=" not in loc:
+        loc = urllib.parse.urljoin(SSO_HOST, response.headers.get("Location") or "")
+        if not _is_jwxt_url(loc) or "ticket=" not in urllib.parse.urlsplit(loc).query:
             return False
 
         try:

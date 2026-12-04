@@ -1,7 +1,9 @@
 import io
+import json
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -110,9 +112,10 @@ class CliTests(unittest.TestCase):
             with (
                 patch.object(cli, "COOKIES_FILE", cookie_path),
                 patch.object(cli, "_verify_cookies", return_value=True),
+                patch.object(cli, "_read_cookie_input", return_value="_WEU=foo; GS_SESSIONID=bar"),
                 redirect_stdout(output),
             ):
-                ret = cli.main(["cookie", "-i", "_WEU=foo; GS_SESSIONID=bar"])
+                ret = cli.main(["cookie", "-i"])
                 self.assertEqual(ret, 0)
                 self.assertTrue(cookie_path.is_file())
 
@@ -129,11 +132,47 @@ class CliTests(unittest.TestCase):
             with (
                 patch.object(cli, "COOKIES_FILE", cookie_path),
                 patch.object(cli, "_verify_cookies", return_value=False),
+                patch.object(cli, "_read_cookie_input", return_value="_WEU=expired; GS_SESSIONID=bad"),
             ):
-                ret = cli.main(["cookie", "-i", "_WEU=expired; GS_SESSIONID=bad"])
+                ret = cli.main(["cookie", "-i"])
 
             self.assertEqual(ret, 1)
             self.assertEqual(cookie_path.read_text(encoding="utf-8"), original)
+
+    def test_cookie_on_command_line_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cookie_path = Path(directory) / "cookies.json"
+            with (
+                patch.object(cli, "COOKIES_FILE", cookie_path),
+                patch.object(cli, "_verify_cookies") as verify,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                ret = cli.main(["cookie", "-i", "_WEU=foo"])
+
+            self.assertEqual(ret, 2)
+            self.assertIn("不再支持", err.getvalue())
+            verify.assert_not_called()
+            self.assertFalse(cookie_path.exists())
+
+    def test_cookie_import_reads_piped_stdin(self) -> None:
+        fake_stdin = io.StringIO('[{"name": "_WEU", "value": "x", "domain": "jwxt.bistu.edu.cn"}]\n')
+        fake_stdin.isatty = lambda: False  # type: ignore[method-assign]
+        with patch.object(sys, "stdin", fake_stdin):
+            raw = cli._read_cookie_input()
+        self.assertIsNotNone(raw)
+        self.assertEqual(cli._parse_cookie_input(raw or "")[0]["name"], "_WEU")
+
+    def test_cookie_import_rejects_foreign_or_empty_domain(self) -> None:
+        for domain in ("", "evil.com", "bistu.edu.cn.evil.com", "notbistu.edu.cn"):
+            with self.subTest(domain=domain), self.assertRaisesRegex(ValueError, "domain"):
+                cli._parse_cookie_input(
+                    json.dumps([{"name": "TGC", "value": "x", "domain": domain}])
+                )
+
+        parsed = cli._parse_cookie_input(
+            json.dumps([{"name": "TGC", "value": "x", "domain": ".sso.bistu.edu.cn"}])
+        )
+        self.assertEqual(parsed[0]["domain"], ".sso.bistu.edu.cn")
 
     def test_cookie_clear_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

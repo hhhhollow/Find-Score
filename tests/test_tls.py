@@ -204,6 +204,38 @@ class TlsParserAndValidationTests(unittest.TestCase):
         ):
             self.assertTrue(tls._is_safe_aia_url("http://secure.globalsign.com/ca.crt"))
 
+    def test_aia_fetch_rechecks_connected_peer_against_dns_rebinding(self) -> None:
+        import http.server
+        import threading
+
+        hits: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"internal-secret")
+
+            def log_message(self, *args: object) -> None:
+                return None
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/ca.crt"
+
+        # Simulate a rebinding hostname: the pre-flight DNS check sees a public IP,
+        # but the actual connection lands on loopback.
+        with patch("grade_monitor.tls._is_safe_aia_url", return_value=True):
+            self.assertIsNone(tls._fetch_aia_payload(url))
+        self.assertEqual(hits, [])
+
+        # Sanity check: a plain session would have reached the internal server.
+        self.assertEqual(requests.get(url, timeout=3).content, b"internal-secret")
+
     def test_cache_roundtrip_prunes_invalid_and_expired_certs(self) -> None:
         valid_der = _make_synthetic_cert_der(
             subject_cn="Valid Inter",

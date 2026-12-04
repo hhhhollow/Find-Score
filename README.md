@@ -136,6 +136,19 @@ uv run find-score config
 
 该命令只显示配置文件位置、有效性、脱敏后的学号、查询间隔和 Bark 的非敏感配置，不输出教务密码或 Bark key。
 
+`bark.server` 必须是 `https://` 地址。
+
+### 导入 Cookie（触发风控验证时）
+
+在浏览器中登录教务系统后，复制 Cookie，然后交互粘贴或通过管道导入：
+
+```bash
+uv run find-score cookie -i        # 回车后粘贴
+pbpaste | uv run find-score cookie -i
+```
+
+出于安全考虑，不支持把 Cookie 直接写在命令行参数里（会留在 shell 历史和进程列表中）。Cookie 的 domain 必须属于 `bistu.edu.cn`，所有 Cookie 只会通过 HTTPS 发送到 `*.bistu.edu.cn`。
+
 ### 查看版本
 
 ```bash
