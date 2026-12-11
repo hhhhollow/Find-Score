@@ -1,45 +1,35 @@
 """Run one grade check and exit."""
 
-import fcntl
 import json
 import logging
 import math
 import os
 import re
 import sys
-import time
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from typing import Literal
 
 from requests import RequestException
 
-from .config import (
-    DEFAULT_ALERT_COOLDOWN_HOURS,
-    DEFAULT_ALERT_FAILURE_THRESHOLD,
-    AppConfig,
-    ConfigError,
-    load_config,
-)
-from .notify import send_alert, send_bark, send_recovery
+from .config import AppConfig, ConfigError, load_config
+from .health import handle_failure, record_success
+from .notify import send_bark
 from .session import (
     ApiError,
     Grade,
     JwxtSession,
     SessionExpired,
-    SsoLoginError,
     SsoVerificationRequired,
 )
 from .storage import (
     CACHE_FILE,
     COOKIES_FILE,
-    LOCK_FILE,
     LOG_FILE,
+    LockContentionError,
     atomic_write_json,
-    load_status,
-    save_status,
+    instance_lock,
 )
 
 log = logging.getLogger("find-score")
@@ -69,10 +59,6 @@ def configure_logging() -> None:
     log.addHandler(file_handler)
 
 
-class LockContentionError(RuntimeError):
-    """Raised when another instance of Find-Score is already running."""
-
-
 @dataclass(frozen=True)
 class CheckReport:
     status: Literal["initialized", "unchanged", "changed"]
@@ -80,26 +66,6 @@ class CheckReport:
     total_courses: int
     weighted_average: float | None
     changed_count: int = 0
-
-
-@contextmanager
-def instance_lock(wait_seconds: float = 0.0) -> Iterator[None]:
-    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0.0, wait_seconds)
-    with open(LOCK_FILE, "a+", encoding="utf-8") as file:
-        while True:
-            try:
-                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError as error:
-                if time.monotonic() >= deadline:
-                    raise LockContentionError("已有 Find-Score 查询正在运行") from error
-                time.sleep(0.3)
-        file.seek(0)
-        file.truncate()
-        file.write(str(os.getpid()))
-        file.flush()
-        yield
 
 
 def _cache_key(grade: Grade) -> str:
@@ -122,7 +88,7 @@ def load_cache() -> dict[str, str] | None:
             data = json.load(file)
     except FileNotFoundError:
         return None
-    except (OSError, json.JSONDecodeError):
+    except ValueError:
         log.warning("成绩缓存损坏，将重新建立基线")
         return None
 
@@ -132,11 +98,7 @@ def load_cache() -> dict[str, str] | None:
     ):
         log.warning("成绩缓存格式无效，将重新建立基线")
         return None
-    return {
-        key: value
-        for key, value in data.items()
-        if isinstance(key, str) and isinstance(value, str)
-    }
+    return data
 
 
 def _parse_entry_year(student_id: str) -> int:
@@ -216,141 +178,6 @@ def _format_grade(grade: Grade, entry_year: int, old_score: str | None = None) -
     return "\n".join(lines)
 
 
-def _safe_float(value: object, default: float = 0.0) -> float:
-    try:
-        if value is None:
-            return default
-        result = float(value)  # type: ignore[arg-type]
-        return result if math.isfinite(result) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _safe_int(value: object, default: int = 0) -> int:
-    try:
-        if value is None:
-            return default
-        if isinstance(value, float):
-            return int(value) if math.isfinite(value) else default
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
-
-
-ALERT_COOLDOWN_SECONDS = int(DEFAULT_ALERT_COOLDOWN_HOURS * 3600)
-
-
-def record_success(cfg: AppConfig | None = None) -> None:
-    now_iso = time.strftime("%Y-%m-%d %H:%M:%S")
-    status = load_status()
-
-    last_status = str(status.get("status") or "HEALTHY")
-    last_notified = _safe_float(status.get("last_error_notified_at"), 0.0)
-    last_error = status.get("last_error")
-    failures = _safe_int(status.get("consecutive_failures"), 0)
-
-    if last_status == "UNHEALTHY" and last_notified > 0 and cfg is not None:
-        title = "🟢 Find-Score 恢复正常"
-        lines = ["教务系统查询已恢复正常。"]
-        if last_error:
-            summary = str(last_error).strip().splitlines()[0][:80]
-            lines.append(f"已恢复异常：{summary}")
-        if failures > 1:
-            lines.append(f"持续异常次数：{failures} 次")
-        text = "\n".join(lines)
-
-        try:
-            bark = cfg["bark"]
-            sent = send_recovery(
-                bark["key"],
-                text,
-                title=title,
-                server=bark["server"],
-                group=bark["group"],
-                sound=bark.get("sound", "bell"),
-            )
-            if sent:
-                log.info("已发送恢复正常通知 (Bark)")
-            else:
-                log.warning("恢复正常通知发送失败 (Bark 接口返回失败)")
-        except (KeyError, TypeError, ValueError, RequestException) as notify_err:
-            log.warning("发送恢复正常通知发生错误: %s", notify_err)
-
-    status["status"] = "HEALTHY"
-    status["last_success_at"] = now_iso
-    status["consecutive_failures"] = 0
-    status["last_error"] = None
-    status["last_error_notified_at"] = 0
-    save_status(status)
-
-
-def handle_failure(error: Exception, cfg: AppConfig | None = None) -> None:
-    now = time.time()
-    now_iso = time.strftime("%Y-%m-%d %H:%M:%S")
-    status = load_status()
-
-    last_status = str(status.get("status") or "HEALTHY")
-    if last_status == "HEALTHY":
-        last_notified = 0.0
-        failures = 1
-        status["last_error_notified_at"] = 0
-    else:
-        last_notified = _safe_float(status.get("last_error_notified_at"), 0.0)
-        failures = _safe_int(status.get("consecutive_failures"), 0) + 1
-
-    status["status"] = "UNHEALTHY"
-    status["last_error"] = str(error)
-    status["last_error_at"] = now_iso
-    status["consecutive_failures"] = failures
-
-    cooldown = ALERT_COOLDOWN_SECONDS
-    if cfg and "alert_cooldown_hours" in cfg:
-        cooldown = _safe_float(cfg["alert_cooldown_hours"], DEFAULT_ALERT_COOLDOWN_HOURS) * 3600
-
-    threshold = DEFAULT_ALERT_FAILURE_THRESHOLD
-    if cfg and "alert_failure_threshold" in cfg:
-        threshold = max(
-            1,
-            _safe_int(cfg["alert_failure_threshold"], DEFAULT_ALERT_FAILURE_THRESHOLD),
-        )
-
-    if last_notified <= 0:
-        should_notify = isinstance(error, SsoVerificationRequired) or failures >= threshold
-    else:
-        should_notify = (now - last_notified) >= cooldown
-
-    if should_notify and cfg is not None:
-        if isinstance(error, SsoVerificationRequired):
-            title = "⚠️ Find-Score 风控告警"
-            text = (
-                "教务系统会话已失效且触发风控验证（滑块/验证码/MFA）。\n"
-                "自动重登受阻，请在浏览器中登录后执行 'find-score cookie' 导入 Cookie。"
-            )
-        else:
-            title = "⚠️ Find-Score 监控异常"
-            text = f"成绩监控运行失败：{error}\n若持续失败请检查网络或执行 'find-score check' 排查。"
-
-        try:
-            bark = cfg["bark"]
-            sent = send_alert(
-                bark["key"],
-                text,
-                title=title,
-                server=bark["server"],
-                group=bark["group"],
-                sound="alarm",
-            )
-            if sent:
-                status["last_error_notified_at"] = now
-                log.info("已发送异常告警通知 (Bark)")
-            else:
-                log.warning("异常告警通知发送失败 (Bark 接口返回失败)")
-        except (KeyError, TypeError, ValueError, RequestException) as notify_err:
-            log.warning("发送异常告警通知发生错误: %s", notify_err)
-
-    save_status(status)
-
-
 def _fetch_grades(client: JwxtSession) -> list[Grade]:
     try:
         return client.fetch_all_grades()
@@ -364,15 +191,7 @@ def _fetch_grades(client: JwxtSession) -> list[Grade]:
 
 
 def _send(cfg: AppConfig, text: str, title: str) -> bool:
-    bark = cfg["bark"]
-    return send_bark(
-        bark["key"],
-        text,
-        title=title,
-        server=bark["server"],
-        group=bark["group"],
-        sound=bark["sound"],
-    )
+    return send_bark(text=text, title=title, **cfg["bark"])
 
 
 def check_once(cfg: AppConfig | None = None, *, notify_always: bool = False) -> CheckReport:
@@ -478,59 +297,44 @@ def run_once(cfg: AppConfig | None = None) -> bool:
     return True
 
 
+def _run_check(cfg: AppConfig, *, manual: bool, notify_always: bool) -> int:
+    try:
+        report = check_once(cfg, notify_always=notify_always)
+    except Exception as error:
+        if isinstance(error, (ConfigError, OSError, RuntimeError, SessionExpired)):
+            log.error("%s", error)
+        else:
+            log.exception("查询失败")
+        if manual:
+            if isinstance(error, SsoVerificationRequired):
+                print("⚠️ 教务系统触发风控验证，请在电脑端重新导入 Cookie", file=sys.stderr)
+            else:
+                print(f"❌ 查询失败：{error}", file=sys.stderr)
+        handle_failure(error, cfg)
+        return 1
+
+    record_success(cfg)
+    if manual:
+        print(report.summary)
+    return 0
+
+
 def main(*, manual: bool = False, notify_always: bool = False) -> int:
     os.umask(0o077)
-    cfg: AppConfig | None = None
     try:
         configure_logging()
         cfg = load_config()
-    except (ConfigError, OSError) as error:
-        log.error("初始化配置失败: %s", error)
-        if manual:
-            print(f"❌ 初始化配置失败：{error}", file=sys.stderr)
-        return 1
-
-    try:
-        lock = instance_lock(wait_seconds=15.0) if manual else instance_lock()
-        with lock:
-            if manual or notify_always:
-                report = check_once(cfg, notify_always=notify_always)
-                record_success(cfg)
-                if manual:
-                    print(report.summary)
-            else:
-                run_once(cfg)
-                record_success(cfg)
-            return 0
+        with instance_lock(wait_seconds=15.0 if manual else 0.0):
+            return _run_check(cfg, manual=manual, notify_always=notify_always)
     except LockContentionError as error:
         log.info("%s，跳过本次执行", error)
         if manual:
             print("⏳ 后台正在查询中，请稍后再试")
         return 0
-    except (
-        ConfigError,
-        OSError,
-        RuntimeError,
-        RequestException,
-        SessionExpired,
-        SsoLoginError,
-    ) as error:
-        log.error("%s", error)
-        handle_failure(error, cfg)
+    except (ConfigError, OSError) as error:
+        log.error("运行失败: %s", error)
         if manual:
-            if isinstance(error, SsoVerificationRequired):
-                print(
-                    "⚠️ 教务系统触发风控验证，请在电脑端重新导入 Cookie",
-                    file=sys.stderr,
-                )
-            else:
-                print(f"❌ 查询失败：{error}", file=sys.stderr)
-        return 1
-    except Exception as error:
-        log.exception("查询失败")
-        handle_failure(error, cfg)
-        if manual:
-            print(f"❌ 查询异常：{error}", file=sys.stderr)
+            print(f"❌ 运行失败：{error}", file=sys.stderr)
         return 1
 
 

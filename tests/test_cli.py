@@ -13,24 +13,50 @@ from grade_monitor import cli
 
 
 class CliTests(unittest.TestCase):
-    def test_no_command_runs_one_check(self) -> None:
-        with patch.object(cli, "check_main", return_value=7) as check:
-            self.assertEqual(cli.main([]), 7)
-        check.assert_called_once_with()
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.cookie_path = Path(directory) / "cookies.json"
+        self.enterContext(patch.object(cli, "COOKIES_FILE", self.cookie_path))
+        self.enterContext(patch("grade_monitor.storage.LOCK_FILE", Path(directory) / "check.lock"))
 
-    def test_check_command_runs_one_check(self) -> None:
-        with patch.object(cli, "check_main", return_value=0) as check:
-            self.assertEqual(cli.main(["check"]), 0)
-        check.assert_called_once_with()
+    def test_conflicting_cookie_actions_preserve_file(self) -> None:
+        self.cookie_path.write_text("{}", encoding="utf-8")
+        with (
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as error,
+        ):
+            cli.main(["cookie", "-i", "--clear"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(self.cookie_path.read_text(encoding="utf-8"), "{}")
 
-    def test_check_command_passes_manual_and_notify_flags(self) -> None:
-        with patch.object(cli, "check_main", return_value=0) as check:
-            self.assertEqual(cli.main(["check", "--manual"]), 0)
-        check.assert_called_once_with(manual=True, notify_always=False)
+    def test_cookie_import_rejects_incomplete_json(self) -> None:
+        for raw in ('{"cookie":"x=y"', "{}", "[]", '[{"name":"a","value":"b"},{}]'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                cli._parse_cookie_input(raw)
 
-        with patch.object(cli, "check_main", return_value=0) as check:
-            self.assertEqual(cli.main(["check", "--manual", "--notify-always"]), 0)
-        check.assert_called_once_with(manual=True, notify_always=True)
+    def test_cookie_writes_respect_query_lock(self) -> None:
+        self.cookie_path.write_text("{}", encoding="utf-8")
+        with (
+            patch.object(cli, "_read_cookie_input", return_value="name=value"),
+            patch.object(cli, "_verify_cookies", return_value=True),
+            patch.object(cli, "instance_lock", side_effect=cli.LockContentionError("busy")),
+            redirect_stderr(io.StringIO()),
+            redirect_stdout(io.StringIO()),
+        ):
+            for action in ("--clear", "-i"):
+                self.assertEqual(cli.main(["cookie", action]), 1)
+                self.assertEqual(self.cookie_path.read_text(encoding="utf-8"), "{}")
+
+    def test_check_command_routing(self) -> None:
+        for args, flags in [
+            ([], {}),
+            (["check"], {}),
+            (["check", "--manual"], {"manual": True, "notify_always": False}),
+            (["check", "--manual", "--notify-always"], {"manual": True, "notify_always": True}),
+        ]:
+            with self.subTest(args=args), patch.object(cli, "check_main", return_value=7) as check:
+                self.assertEqual(cli.main(args), 7)
+                check.assert_called_once_with(**flags)
 
     def test_service_commands_are_routed(self) -> None:
         for action in ("start", "stop", "restart", "status", "render"):
@@ -73,86 +99,71 @@ class CliTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "two\nthree\n")
 
     def test_test_notify_success(self) -> None:
-        config = {
-            "jwxt": {"username": "2024012345", "password": "secret-password"},
-            "bark": {
-                "key": "secret-bark-key",
-                "server": "https://api.day.app",
-                "group": "Find-Score",
-                "sound": "bell",
-            },
-            "interval_minutes": 20,
-        }
+        config = {"bark": {"key": "test-key", "server": "https://api.day.app",
+                           "group": "example", "sound": "bell", "ttl": 600}}
         with (
             patch.object(cli, "load_config", return_value=config),
-            patch.object(cli, "send_bark", return_value=True) as send_mock,
+            patch("requests.Session.post") as post,
         ):
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {"code": 200}
             self.assertEqual(cli.main(["test-notify"]), 0)
-            send_mock.assert_called_once()
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], "https://api.day.app/test-key/")
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["group"], "example")
+        self.assertEqual(payload["ttl"], 600)
 
-    def test_cookie_status_command(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            cookie_path = Path(directory) / "cookies.json"
-            cookie_path.write_text(
-                '[{"name": "_WEU", "value": "xyz"}, {"name": "GS_SESSIONID", "value": "123"}]',
-                encoding="utf-8",
-            )
-            output = io.StringIO()
-            with patch.object(cli, "COOKIES_FILE", cookie_path), redirect_stdout(output):
+    def test_cookie_status_lists_names_and_hides_values(self) -> None:
+        mapping = {"_WEU": "private-value", "GS_SESSIONID": "private-session"}
+        for data in (mapping, [{"name": k, "value": v} for k, v in mapping.items()]):
+            with self.subTest(format=type(data).__name__), redirect_stdout(io.StringIO()) as out:
+                self.cookie_path.write_text(json.dumps(data), encoding="utf-8")
                 self.assertEqual(cli.main(["cookie"]), 0)
-
-            text = output.getvalue()
-            self.assertIn("_WEU=✅", text)
-            self.assertIn("GS_SESSIONID=✅", text)
+                self.assertIn("_WEU=✅", out.getvalue())
+                self.assertIn("GS_SESSIONID=✅", out.getvalue())
+                for value in mapping.values():
+                    self.assertNotIn(value, out.getvalue())
 
     def test_cookie_import_command(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            cookie_path = Path(directory) / "cookies.json"
-            output = io.StringIO()
-            with (
-                patch.object(cli, "COOKIES_FILE", cookie_path),
-                patch.object(cli, "_verify_cookies", return_value=True),
-                patch.object(cli, "_read_cookie_input", return_value="_WEU=foo; GS_SESSIONID=bar"),
-                redirect_stdout(output),
-            ):
-                ret = cli.main(["cookie", "-i"])
-                self.assertEqual(ret, 0)
-                self.assertTrue(cookie_path.is_file())
+        output = io.StringIO()
+        with (
+            patch.object(cli, "_verify_cookies", return_value=True),
+            patch.object(cli, "_read_cookie_input", return_value="_WEU=foo; GS_SESSIONID=bar"),
+            redirect_stdout(output),
+        ):
+            ret = cli.main(["cookie", "-i"])
+            self.assertEqual(ret, 0)
+            self.assertTrue(self.cookie_path.is_file())
 
-            text = output.getvalue()
-            self.assertIn("已成功保存", text)
-            self.assertIn("校验成功", text)
+        text = output.getvalue()
+        self.assertIn("已成功保存", text)
+        self.assertIn("校验成功", text)
 
     def test_cookie_import_failure_preserves_existing_session(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            cookie_path = Path(directory) / "cookies.json"
-            original = '[{"name": "_WEU", "value": "working"}]'
-            cookie_path.write_text(original, encoding="utf-8")
+        original = '[{"name": "_WEU", "value": "working"}]'
+        self.cookie_path.write_text(original, encoding="utf-8")
 
-            with (
-                patch.object(cli, "COOKIES_FILE", cookie_path),
-                patch.object(cli, "_verify_cookies", return_value=False),
-                patch.object(cli, "_read_cookie_input", return_value="_WEU=expired; GS_SESSIONID=bad"),
-            ):
-                ret = cli.main(["cookie", "-i"])
+        with (
+            patch.object(cli, "_verify_cookies", return_value=False),
+            patch.object(cli, "_read_cookie_input", return_value="_WEU=expired; GS_SESSIONID=bad"),
+        ):
+            ret = cli.main(["cookie", "-i"])
 
-            self.assertEqual(ret, 1)
-            self.assertEqual(cookie_path.read_text(encoding="utf-8"), original)
+        self.assertEqual(ret, 1)
+        self.assertEqual(self.cookie_path.read_text(encoding="utf-8"), original)
 
     def test_cookie_on_command_line_is_refused(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            cookie_path = Path(directory) / "cookies.json"
-            with (
-                patch.object(cli, "COOKIES_FILE", cookie_path),
-                patch.object(cli, "_verify_cookies") as verify,
-                redirect_stderr(io.StringIO()) as err,
-            ):
-                ret = cli.main(["cookie", "-i", "_WEU=foo"])
+        with (
+            patch.object(cli, "_verify_cookies") as verify,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            ret = cli.main(["cookie", "-i", "_WEU=foo"])
 
-            self.assertEqual(ret, 2)
-            self.assertIn("不再支持", err.getvalue())
-            verify.assert_not_called()
-            self.assertFalse(cookie_path.exists())
+        self.assertEqual(ret, 2)
+        self.assertIn("不再支持", err.getvalue())
+        verify.assert_not_called()
+        self.assertFalse(self.cookie_path.exists())
 
     def test_cookie_import_reads_piped_stdin(self) -> None:
         fake_stdin = io.StringIO('[{"name": "_WEU", "value": "x", "domain": "jwxt.bistu.edu.cn"}]\n')
@@ -175,14 +186,12 @@ class CliTests(unittest.TestCase):
         self.assertEqual(parsed[0]["domain"], ".sso.bistu.edu.cn")
 
     def test_cookie_clear_command(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            cookie_path = Path(directory) / "cookies.json"
-            cookie_path.write_text("[]", encoding="utf-8")
-            output = io.StringIO()
-            with patch.object(cli, "COOKIES_FILE", cookie_path), redirect_stdout(output):
-                ret = cli.main(["cookie", "--clear"])
-                self.assertEqual(ret, 0)
-                self.assertFalse(cookie_path.exists())
+        self.cookie_path.write_text("[]", encoding="utf-8")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            ret = cli.main(["cookie", "--clear"])
+            self.assertEqual(ret, 0)
+            self.assertFalse(self.cookie_path.exists())
 
     @patch("grade_monitor.cli.time.sleep")
     @patch("requests.Session.post")

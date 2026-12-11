@@ -1,8 +1,12 @@
 """Runtime paths and atomic JSON persistence."""
 
+import fcntl
 import json
 import os
 import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,20 +32,41 @@ LOCK_FILE = BASE_DIR / ".grade_monitor.lock"
 CA_CACHE_FILE = BASE_DIR / "ca_intermediates.pem"
 
 
+class LockContentionError(RuntimeError):
+    """Raised when another instance of Find-Score is already running."""
+
+
+@contextmanager
+def instance_lock(wait_seconds: float = 0.0) -> Iterator[None]:
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    with open(LOCK_FILE, "a+", encoding="utf-8") as file:
+        while True:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if time.monotonic() >= deadline:
+                    raise LockContentionError("已有 Find-Score 查询正在运行") from error
+                time.sleep(0.3)
+        file.seek(0)
+        file.truncate()
+        file.write(str(os.getpid()))
+        file.flush()
+        yield
+
+
 def load_status() -> dict[str, Any]:
-    if not STATUS_FILE.is_file():
-        return {}
     try:
         with open(STATUS_FILE, encoding="utf-8") as file:
             data = json.load(file)
             return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return {}
 
 
 def save_status(status: Any) -> None:
     atomic_write_json(STATUS_FILE, status)
-
 
 
 def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:

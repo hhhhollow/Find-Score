@@ -23,6 +23,7 @@ class BarkConfig(TypedDict):
     server: str
     group: str
     sound: str
+    ttl: NotRequired[int]
 
 
 class AppConfig(TypedDict):
@@ -70,18 +71,13 @@ def _positive_int(value: object, field: str) -> int:
 
 
 def _positive_float(value: object, field: str) -> float:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise ConfigError(f"{field} 必须是正数")
 
-    if isinstance(value, (int, float)):
+    try:
         result = float(value)
-    elif isinstance(value, str):
-        try:
-            result = float(value.strip())
-        except ValueError as error:
-            raise ConfigError(f"{field} 必须是正数") from error
-    else:
-        raise ConfigError(f"{field} 必须是正数")
+    except (ValueError, OverflowError) as error:
+        raise ConfigError(f"{field} 必须是正数") from error
 
     if not math.isfinite(result) or result <= 0:
         raise ConfigError(f"{field} 必须是正数")
@@ -92,9 +88,10 @@ def _bark_server(value: object) -> str:
     server = _text(value, "bark.server").rstrip("/")
     try:
         parsed = urlsplit(server)
+        port = parsed.port
     except ValueError as error:
-        raise ConfigError("bark.server 必须是有效的 http/https URL") from error
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ConfigError("bark.server 必须是有效的 https URL") from error
+    if parsed.scheme.lower() != "https" or not parsed.hostname or port == 0:
         raise ConfigError("bark.server 必须是有效的 https URL（明文 http 会泄露 Bark key 与成绩内容）")
     if parsed.username is not None or parsed.password is not None:
         raise ConfigError("bark.server 不能包含用户名或密码")
@@ -109,7 +106,9 @@ def load_config(path: Path = CONFIG_FILE) -> AppConfig:
             raw = json.load(file)
     except FileNotFoundError as error:
         raise ConfigError(f"配置文件不存在: {path}") from error
-    except json.JSONDecodeError as error:
+    except UnicodeDecodeError as error:
+        raise ConfigError("配置文件必须使用 UTF-8 编码") from error
+    except ValueError as error:
         raise ConfigError(f"配置文件不是有效 JSON: {error}") from error
 
     if not isinstance(raw, dict):
@@ -133,7 +132,7 @@ def load_config(path: Path = CONFIG_FILE) -> AppConfig:
     threshold_raw = raw.get("alert_failure_threshold", DEFAULT_ALERT_FAILURE_THRESHOLD)
     alert_failure_threshold = _positive_int(threshold_raw, "alert_failure_threshold")
 
-    return {
+    config: AppConfig = {
         "jwxt": {
             "username": _text(jwxt.get("username"), "jwxt.username"),
             "password": _text(jwxt.get("password"), "jwxt.password", strip=False),
@@ -151,3 +150,9 @@ def load_config(path: Path = CONFIG_FILE) -> AppConfig:
         "alert_cooldown_hours": alert_cooldown,
         "alert_failure_threshold": alert_failure_threshold,
     }
+    if "ttl" in bark:
+        ttl = bark["ttl"]
+        if type(ttl) is not int or ttl < 0:
+            raise ConfigError("bark.ttl 必须是非负整数")
+        config["bark"]["ttl"] = ttl
+    return config

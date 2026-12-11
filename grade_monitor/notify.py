@@ -14,12 +14,13 @@ def send_bark(
     server: str = "https://api.day.app",
     group: str = "Find-Score",
     sound: str = "bell",
+    ttl: int | None = None,
     level: str | None = None,
     icon: str | None = None,
     retries: int = 3,
 ) -> bool:
     url = f"{server.rstrip('/')}/{quote(key.strip('/'), safe='')}/"
-    payload = {
+    payload: dict[str, str | int] = {
         "title": title,
         "body": text,
         "group": group,
@@ -29,6 +30,8 @@ def send_bark(
         payload["level"] = level
     if icon:
         payload["icon"] = icon
+    if ttl is not None:
+        payload["ttl"] = ttl
 
     with requests.Session() as session:
         session.trust_env = False
@@ -63,6 +66,7 @@ def send_alert(
     server: str = "https://api.day.app",
     group: str = "Find-Score",
     sound: str = "alarm",
+    ttl: int | None = None,
     level: str = "timeSensitive",
     retries: int = 3,
 ) -> bool:
@@ -75,6 +79,7 @@ def send_alert(
         group=group,
         sound=sound,
         level=level,
+        ttl=ttl,
         retries=retries,
     )
 
@@ -87,6 +92,7 @@ def send_recovery(
     server: str = "https://api.day.app",
     group: str = "Find-Score",
     sound: str = "bell",
+    ttl: int | None = None,
     retries: int = 3,
 ) -> bool:
     """发送服务自愈与恢复正常通知。"""
@@ -97,6 +103,7 @@ def send_recovery(
         server=server,
         group=group,
         sound=sound,
+        ttl=ttl,
         retries=retries,
     )
 

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections.abc import Sequence
@@ -20,7 +21,15 @@ from .session import (
     normalize_cookie_domain,
     set_secure_cookie,
 )
-from .storage import CONFIG_FILE, COOKIES_FILE, LOG_FILE, atomic_write_json, load_status
+from .storage import (
+    CONFIG_FILE,
+    COOKIES_FILE,
+    LOG_FILE,
+    LockContentionError,
+    atomic_write_json,
+    instance_lock,
+    load_status,
+)
 
 _SERVICE_ACTIONS = ("start", "stop", "restart", "status", "render")
 
@@ -60,7 +69,11 @@ def _show_config() -> int:
     bark = cfg["bark"]
     print(f"Bark: {bark['server']} | {bark['group']} | {bark['sound']}")
 
-    status = load_status()
+    try:
+        status = load_status()
+    except OSError as error:
+        print(f"读取健康状态失败：{error}", file=sys.stderr)
+        return 1
     if status:
         state = status.get("status", "UNKNOWN")
         icon = "🟢" if state == "HEALTHY" else "🔴"
@@ -98,12 +111,9 @@ def _test_notify() -> int:
     bark = cfg["bark"]
     print(f"正在向 Bark 发送测试通知: {bark['server']} (Group: {bark['group']})...")
     ok = send_bark(
-        bark["key"],
-        "这是一条来自 Find-Score 的测试通知，通道工作正常！🎉",
+        text="这是一条来自 Find-Score 的测试通知，通道工作正常！🎉",
         title="Find-Score 测试通知",
-        server=bark["server"],
-        group=bark["group"],
-        sound=bark["sound"],
+        **bark,
     )
     if ok:
         print("✅ Bark 测试通知发送成功！请检查手机端 Bark。")
@@ -133,29 +143,23 @@ def _parse_cookie_input(raw: str) -> list[dict[str, str]]:
     if not raw:
         raise ValueError("输入的 Cookie 不能为空")
 
-    if raw.startswith(("[", "{")):
-        try:
-            data = json.loads(raw)
-            if isinstance(data, list):
-                result: list[dict[str, str]] = []
-                for item in data:
-                    if isinstance(item, dict) and "name" in item and "value" in item:
-                        result.append(
-                            _cookie_entry(
-                                item["name"],
-                                item["value"],
-                                item.get("domain", JWXT_HOST),
-                                item.get("path", "/"),
-                            )
-                        )
-                if result:
-                    return result
-            elif isinstance(data, dict):
-                return [_cookie_entry(k, v) for k, v in data.items()]
-        except json.JSONDecodeError:
-            pass
-
     result: list[dict[str, str]] = []
+    if raw.startswith(("[", "{")):
+        data = json.loads(raw)
+        if not data:
+            raise ValueError("输入的 Cookie 不能为空")
+        if isinstance(data, dict):
+            return [_cookie_entry(k, v) for k, v in data.items()]
+        for item in data:
+            if not isinstance(item, dict) or "name" not in item or "value" not in item:
+                raise ValueError("Cookie 数组的每项都必须包含 name 和 value")
+            result.append(
+                _cookie_entry(
+                    item["name"], item["value"], item.get("domain", JWXT_HOST), item.get("path", "/")
+                )
+            )
+        return result
+
     for part in raw.split(";"):
         part = part.strip()
         if not part or "=" not in part:
@@ -233,11 +237,12 @@ def _handle_cookie(args: argparse.Namespace) -> int:
         return 2
 
     if getattr(args, "clear", False):
-        if COOKIES_FILE.exists():
-            COOKIES_FILE.unlink()
-            print(f"🗑️ 已删除本地 Cookie 文件: {COOKIES_FILE}")
-        else:
-            print(f"本地 Cookie 文件不存在: {COOKIES_FILE}")
+        with instance_lock(wait_seconds=15.0):
+            try:
+                COOKIES_FILE.unlink()
+                print(f"🗑️ 已删除本地 Cookie 文件: {COOKIES_FILE}")
+            except FileNotFoundError:
+                print(f"本地 Cookie 文件不存在: {COOKIES_FILE}")
         return 0
 
     if getattr(args, "import_cookie", False):
@@ -259,32 +264,36 @@ def _handle_cookie(args: argparse.Namespace) -> int:
             )
             return 1
 
-        atomic_write_json(COOKIES_FILE, parsed)
+        with instance_lock(wait_seconds=15.0):
+            atomic_write_json(COOKIES_FILE, parsed)
         print(f"💾 已成功保存 {len(parsed)} 个 Cookie 至: {COOKIES_FILE}")
         print("✅ 校验成功：Cookie 有效，教务系统鉴权通过！")
         return 0
 
     # Default: show cookie status
     print(f"Cookie 文件: {COOKIES_FILE}")
-    if not COOKIES_FILE.is_file():
-        print("状态: 未创建 (尚未登录或已清理)")
-        return 0
-
     try:
         with open(COOKIES_FILE, encoding="utf-8") as file:
             data = json.load(file)
+            modified = os.fstat(file.fileno()).st_mtime
+    except FileNotFoundError:
+        print("状态: 未创建 (尚未登录或已清理)")
+        return 0
     except (OSError, ValueError) as err:
         print(f"状态: 文件损坏 ({err})", file=sys.stderr)
         return 1
 
-    if not isinstance(data, list):
-        print("状态: 格式无效 (必须为 JSON 列表)")
+    if isinstance(data, dict):
+        names = list(data)
+    elif isinstance(data, list):
+        names = [c.get("name") for c in data if isinstance(c, dict) and "name" in c]
+    else:
+        print("状态: 格式无效 (必须为 JSON 列表或对象)")
         return 1
 
-    names = [c.get("name") for c in data if isinstance(c, dict) and "name" in c]
     has_weu = "_WEU" in names
     has_gssid = "GS_SESSIONID" in names
-    mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(COOKIES_FILE.stat().st_mtime))
+    mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(modified))
 
     print(f"最后更新: {mtime}")
     print(f"包含项 ({len(names)}): {', '.join(str(n) for n in names)}")
@@ -320,7 +329,8 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("test-notify", help="向 Bark 发送一条测试通知")
 
     cookie_parser = subparsers.add_parser("cookie", help="查看、导入或清理本地会话 Cookie")
-    cookie_parser.add_argument(
+    cookie_actions = cookie_parser.add_mutually_exclusive_group()
+    cookie_actions.add_argument(
         "-i", "--import",
         dest="import_cookie",
         action="store_true",
@@ -332,7 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=argparse.SUPPRESS,
     )
-    cookie_parser.add_argument(
+    cookie_actions.add_argument(
         "--clear",
         action="store_true",
         help="删除本地已保存的 Cookie",
@@ -361,7 +371,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "test-notify":
         return _test_notify()
     if args.command == "cookie":
-        return _handle_cookie(args)
+        try:
+            return _handle_cookie(args)
+        except (LockContentionError, OSError) as error:
+            print(f"❌ Cookie 操作失败：{error}", file=sys.stderr)
+            return 1
 
     parser.error(f"未知命令: {args.command}")
     return 2

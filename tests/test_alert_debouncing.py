@@ -1,417 +1,226 @@
+import tempfile
 import time
 import unittest
-from unittest.mock import MagicMock, patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-from grade_monitor.__main__ import (
-    LockContentionError,
-    _fetch_grades,
-    handle_failure,
-    main,
-    record_success,
-)
+from requests import RequestException
+
+from grade_monitor.__main__ import _fetch_grades, main
+from grade_monitor.health import handle_failure, record_success
 from grade_monitor.session import SessionExpired, SsoVerificationRequired
+from grade_monitor.storage import (
+    LockContentionError,
+    instance_lock,
+    load_status,
+    save_status,
+)
 
 
 class AlertDebouncingTests(unittest.TestCase):
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    @patch("grade_monitor.__main__.send_alert")
-    def test_transient_failure_alerts_after_threshold(
-        self,
-        send_alert_mock: MagicMock,
-        load_status_mock: MagicMock,
-        save_status_mock: MagicMock,
-    ) -> None:
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
-
-        # 1st transient failure: marks UNHEALTHY but suppresses immediate Bark alarm
-        load_status_mock.return_value = {
-            "status": "HEALTHY",
-            "last_error_notified_at": 0,
-            "consecutive_failures": 0,
-        }
-        handle_failure(RuntimeError("网络超时"), cfg)
-
-        send_alert_mock.assert_not_called()
-        first_saved = save_status_mock.call_args[0][0]
-        self.assertEqual(first_saved["status"], "UNHEALTHY")
-        self.assertEqual(first_saved["consecutive_failures"], 1)
-        self.assertEqual(first_saved["last_error_notified_at"], 0)
-
-        # 2nd consecutive failure: reaches default threshold (2) and triggers alert
-        load_status_mock.return_value = dict(first_saved)
-        send_alert_mock.return_value = True
-        handle_failure(RuntimeError("网络超时"), cfg)
-
-        send_alert_mock.assert_called_once()
-        second_saved = save_status_mock.call_args[0][0]
-        self.assertEqual(second_saved["status"], "UNHEALTHY")
-        self.assertEqual(second_saved["consecutive_failures"], 2)
-        self.assertGreater(second_saved["last_error_notified_at"], 0)
-
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    @patch("grade_monitor.__main__.send_alert")
-    def test_repeated_failure_within_cooldown_is_debounced(self, send_alert_mock: MagicMock, load_status_mock: MagicMock, save_status_mock: MagicMock) -> None:
-        recent_time = time.time() - 300  # 5 minutes ago (cooldown is 6 hours)
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error_notified_at": recent_time,
-            "consecutive_failures": 1,
-        }
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
-
-        handle_failure(RuntimeError("网络超时"), cfg)
-
-        send_alert_mock.assert_not_called()
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["status"], "UNHEALTHY")
-        self.assertEqual(saved["consecutive_failures"], 2)
-
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    @patch("grade_monitor.__main__.send_alert")
-    def test_failure_after_cooldown_sends_alert_again(self, send_alert_mock: MagicMock, load_status_mock: MagicMock, save_status_mock: MagicMock) -> None:
-        old_time = time.time() - (7 * 3600)  # 7 hours ago (cooldown is 6 hours)
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error_notified_at": old_time,
-            "consecutive_failures": 50,
-        }
-        send_alert_mock.return_value = True
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
-
-        handle_failure(RuntimeError("持续故障"), cfg)
-
-        send_alert_mock.assert_called_once()
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["consecutive_failures"], 51)
-        self.assertGreater(saved["last_error_notified_at"], old_time)
-
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    @patch("grade_monitor.__main__.send_alert")
-    def test_sso_verification_required_sends_custom_alert(self, send_alert_mock: MagicMock, load_status_mock: MagicMock, save_status_mock: MagicMock) -> None:
-        load_status_mock.return_value = {
-            "status": "HEALTHY",
-            "last_error_notified_at": 0,
-            "consecutive_failures": 0,
-        }
-        send_alert_mock.return_value = True
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
-
-        handle_failure(SsoVerificationRequired("触发阿里滑块"), cfg)
-
-        send_alert_mock.assert_called_once()
-        call_args = send_alert_mock.call_args
-        title = call_args.kwargs.get("title", "")
-        body = call_args.args[1] if len(call_args.args) > 1 else ""
-        self.assertIn("风控", title)
-        self.assertIn("Cookie", body)
-
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    def test_record_success_resets_state(self, load_status_mock: MagicMock, save_status_mock: MagicMock) -> None:
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error": "Some error",
-            "consecutive_failures": 5,
-            "last_error_notified_at": 123456.0,
-        }
-        record_success()
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["status"], "HEALTHY")
-        self.assertEqual(saved["consecutive_failures"], 0)
-        self.assertIsNone(saved["last_error"])
-        self.assertEqual(saved["last_error_notified_at"], 0)
-
-    @patch("grade_monitor.__main__.send_recovery")
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    def test_record_success_sends_recovery_when_previously_alerted(
-        self,
-        load_status_mock: MagicMock,
-        save_status_mock: MagicMock,
-        send_recovery_mock: MagicMock,
-    ) -> None:
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error": "404 Client Error: for url: https://jwxt.bistu.edu.cn/...",
-            "consecutive_failures": 3,
-            "last_error_notified_at": 1780000000.0,
-        }
-        send_recovery_mock.return_value = True
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score", "sound": "bell"}}
-
-        record_success(cfg)
-
-        send_recovery_mock.assert_called_once()
-        call_args = send_recovery_mock.call_args
-        self.assertEqual(call_args.args[0], "test_key")
-        body = call_args.args[1]
-        self.assertIn("已恢复异常", body)
-        self.assertIn("持续异常次数：3 次", body)
-        self.assertEqual(call_args.kwargs.get("title"), "🟢 Find-Score 恢复正常")
-        self.assertEqual(call_args.kwargs.get("sound"), "bell")
-
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["status"], "HEALTHY")
-        self.assertEqual(saved["consecutive_failures"], 0)
-        self.assertIsNone(saved["last_error"])
-        self.assertEqual(saved["last_error_notified_at"], 0)
-
-    @patch("grade_monitor.__main__.send_recovery")
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    def test_record_success_healthy_does_not_send_recovery(
-        self,
-        load_status_mock: MagicMock,
-        save_status_mock: MagicMock,
-        send_recovery_mock: MagicMock,
-    ) -> None:
-        load_status_mock.return_value = {
-            "status": "HEALTHY",
-            "last_error": None,
-            "consecutive_failures": 0,
-            "last_error_notified_at": 0,
-        }
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
-
-        record_success(cfg)
-
-        send_recovery_mock.assert_not_called()
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["status"], "HEALTHY")
-
-    @patch("grade_monitor.__main__.send_recovery")
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    def test_record_success_unhealthy_without_prior_alert_does_not_send_recovery(
-        self,
-        load_status_mock: MagicMock,
-        save_status_mock: MagicMock,
-        send_recovery_mock: MagicMock,
-    ) -> None:
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error": "Transient error",
-            "consecutive_failures": 1,
-            "last_error_notified_at": 0,
-        }
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
-
-        record_success(cfg)
-
-        send_recovery_mock.assert_not_called()
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["status"], "HEALTHY")
-
-    @patch("grade_monitor.__main__.send_recovery")
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    def test_record_success_handles_send_recovery_exception(
-        self,
-        load_status_mock: MagicMock,
-        save_status_mock: MagicMock,
-        send_recovery_mock: MagicMock,
-    ) -> None:
-        import requests
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error": "Connection error",
-            "consecutive_failures": 1,
-            "last_error_notified_at": 1780000000.0,
-        }
-        send_recovery_mock.side_effect = requests.RequestException("Network failure")
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
-
-        # Should not raise exception
-        record_success(cfg)
-
-        send_recovery_mock.assert_called_once()
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["status"], "HEALTHY")
-        self.assertEqual(saved["last_error_notified_at"], 0)
-
-    @patch("grade_monitor.__main__.handle_failure")
-    @patch("grade_monitor.__main__.record_success")
-    @patch("grade_monitor.__main__.instance_lock")
-    @patch("grade_monitor.__main__.load_config")
-    @patch("grade_monitor.__main__.configure_logging")
-    def test_instance_lock_contention_exits_cleanly_without_alert(
-        self,
-        configure_logging_mock: MagicMock,
-        load_config_mock: MagicMock,
-        instance_lock_mock: MagicMock,
-        record_success_mock: MagicMock,
-        handle_failure_mock: MagicMock,
-    ) -> None:
-        load_config_mock.return_value = {
-            "jwxt": {"username": "user", "password": "pwd"},
-            "bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score", "sound": "bell"},
-            "interval_minutes": 20,
-            "alert_cooldown_hours": 6.0,
-        }
-        instance_lock_mock.side_effect = LockContentionError("已有 Find-Score 查询正在运行")
-
-        exit_code = main()
-
-        self.assertEqual(exit_code, 0)
-        handle_failure_mock.assert_not_called()
-        record_success_mock.assert_not_called()
-
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    def test_dirty_status_fields_do_not_crash_record_success(
-        self,
-        load_status_mock: MagicMock,
-        save_status_mock: MagicMock,
-    ) -> None:
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error": "Some error",
-            "consecutive_failures": "oops_not_an_int",
-            "last_error_notified_at": "oops_not_a_float",
-        }
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
-
-        # Should not raise ValueError
-        record_success(cfg)
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["status"], "HEALTHY")
-        self.assertEqual(saved["consecutive_failures"], 0)
-        self.assertEqual(saved["last_error_notified_at"], 0)
-
-    @patch("grade_monitor.__main__.send_alert")
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    def test_dirty_status_fields_do_not_crash_handle_failure(
-        self,
-        load_status_mock: MagicMock,
-        save_status_mock: MagicMock,
-        send_alert_mock: MagicMock,
-    ) -> None:
-        load_status_mock.return_value = {
-            "status": "HEALTHY",
-            "last_error": "Some error",
-            "consecutive_failures": "invalid",
-            "last_error_notified_at": "invalid",
-        }
-        cfg = {"bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"}}
-        send_alert_mock.return_value = True
-
-        # Should not raise ValueError
-        handle_failure(RuntimeError("网络失败"), cfg)
-        send_alert_mock.assert_not_called()
-        saved = save_status_mock.call_args[0][0]
-        self.assertEqual(saved["status"], "UNHEALTHY")
-        self.assertEqual(saved["consecutive_failures"], 1)
-        self.assertEqual(saved["last_error_notified_at"], 0)
-
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    @patch("grade_monitor.__main__.send_alert")
-    def test_custom_alert_cooldown_hours_is_respected(
-        self,
-        send_alert_mock: MagicMock,
-        load_status_mock: MagicMock,
-        save_status_mock: MagicMock,
-    ) -> None:
-        one_hour_ago = time.time() - 3600
-        three_hours_ago = time.time() - (3 * 3600)
-        cfg = {
-            "bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"},
-            "alert_cooldown_hours": 2.0,
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(
+            patch("grade_monitor.storage.STATUS_FILE", directory / "status.json")
+        )
+        self.alert = self.enterContext(
+            patch("grade_monitor.health.send_alert", return_value=True)
+        )
+        self.recovery = self.enterContext(
+            patch("grade_monitor.health.send_recovery", return_value=True)
+        )
+        self.cfg = {
+            "bark": {
+                "key": "test_key",
+                "server": "https://api.day.app",
+                "group": "Find-Score",
+                "ttl": 600,
+            }
         }
 
-        # 1 hour ago with 2h cooldown: debounced, no alert
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error_notified_at": one_hour_ago,
-            "consecutive_failures": 2,
-        }
-        handle_failure(RuntimeError("持续故障"), cfg)
-        send_alert_mock.assert_not_called()
+    def test_unreadable_health_status_is_preserved(self) -> None:
+        with (
+            patch("builtins.open", side_effect=PermissionError),
+            patch("grade_monitor.health.save_status") as save,
+            self.assertRaises(PermissionError),
+        ):
+            record_success()
+        save.assert_not_called()
 
-        # 3 hours ago with 2h cooldown: expired, sends alert
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error_notified_at": three_hours_ago,
-            "consecutive_failures": 3,
-        }
-        send_alert_mock.return_value = True
-        handle_failure(RuntimeError("持续故障"), cfg)
-        send_alert_mock.assert_called_once()
+    def test_alert_at_failure_threshold(self) -> None:
+        for settings, threshold in [({}, 2), ({"alert_failure_threshold": 3}, 3)]:
+            with self.subTest(settings=settings):
+                save_status(
+                    {
+                        "status": "HEALTHY",
+                        "consecutive_failures": "invalid",
+                        "last_error_notified_at": "invalid",
+                    }
+                )
+                self.alert.reset_mock()
+                for count in range(1, threshold + 1):
+                    handle_failure(RuntimeError("网络超时"), self.cfg | settings)
+                    status = load_status()
+                    self.assertEqual(status["status"], "UNHEALTHY")
+                    self.assertEqual(status["consecutive_failures"], count)
+                    if count < threshold:
+                        self.alert.assert_not_called()
+                        self.assertEqual(status["last_error_notified_at"], 0)
+                self.alert.assert_called_once()
+                self.assertGreater(load_status()["last_error_notified_at"], 0)
 
-    @patch("grade_monitor.__main__.save_status")
-    @patch("grade_monitor.__main__.load_status")
-    @patch("grade_monitor.__main__.send_alert")
-    def test_custom_alert_failure_threshold_is_respected(
-        self,
-        send_alert_mock: MagicMock,
-        load_status_mock: MagicMock,
-        save_status_mock: MagicMock,
-    ) -> None:
-        cfg = {
-            "bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score"},
-            "alert_failure_threshold": 3,
-        }
-        send_alert_mock.return_value = True
+    def test_alert_cooldown(self) -> None:
+        for settings, hours in [({}, 6), ({"alert_cooldown_hours": 2}, 2)]:
+            for elapsed in (hours - 1, hours + 1):
+                with self.subTest(settings=settings, elapsed=elapsed):
+                    previous = time.time() - elapsed * 3600
+                    save_status(
+                        {
+                            "status": "UNHEALTHY",
+                            "consecutive_failures": 50,
+                            "last_error_notified_at": previous,
+                        }
+                    )
+                    self.alert.reset_mock()
+                    handle_failure(RuntimeError("持续故障"), self.cfg | settings)
+                    status = load_status()
+                    self.assertEqual(status["status"], "UNHEALTHY")
+                    self.assertEqual(status["consecutive_failures"], 51)
+                    if elapsed < hours:
+                        self.alert.assert_not_called()
+                        self.assertEqual(status["last_error_notified_at"], previous)
+                    else:
+                        self.alert.assert_called_once()
+                        self.assertGreater(status["last_error_notified_at"], previous)
 
-        # 2nd failure with threshold=3: still suppressed
-        load_status_mock.return_value = {
-            "status": "UNHEALTHY",
-            "last_error_notified_at": 0,
-            "consecutive_failures": 1,
-        }
-        handle_failure(RuntimeError("网络波动"), cfg)
-        send_alert_mock.assert_not_called()
+    def test_sso_verification_triggers_immediate_alert(self) -> None:
+        handle_failure(SsoVerificationRequired("验证码"), self.cfg)
+        self.alert.assert_called_once()
+        self.assertIn("风控", self.alert.call_args.kwargs["title"])
+        self.assertEqual(self.alert.call_args.kwargs["ttl"], 600)
+        self.assertIn("Cookie", self.alert.call_args.args[1])
 
-        # 3rd failure with threshold=3: sends alert
-        load_status_mock.return_value = save_status_mock.call_args[0][0]
-        handle_failure(RuntimeError("网络波动"), cfg)
-        send_alert_mock.assert_called_once()
+    def test_recovery_notification(self) -> None:
+        for previous_error in ("网络超时", " \n"):
+            with self.subTest(previous_error=previous_error):
+                save_status(
+                    {
+                        "status": "UNHEALTHY",
+                        "last_error": previous_error,
+                        "consecutive_failures": 3,
+                        "last_error_notified_at": 1,
+                    }
+                )
+                self.recovery.reset_mock()
+                record_success(self.cfg)
+                self.recovery.assert_called_once()
+                push = self.recovery.call_args
+                self.assertEqual(push.args[0], "test_key")
+                self.assertEqual(push.kwargs["title"], "🟢 Find-Score 恢复正常")
+                self.assertEqual(push.kwargs["sound"], "bell")
+                self.assertEqual(push.kwargs["ttl"], 600)
+                self.assertIn("持续异常次数：3 次", push.args[1])
+                self.assertEqual(
+                    "已恢复异常" in push.args[1], bool(previous_error.strip())
+                )
+                status = load_status()
+                self.assertEqual(status["status"], "HEALTHY")
+                self.assertEqual(status["consecutive_failures"], 0)
+                self.assertEqual(status["last_error_notified_at"], 0)
+                self.assertIsNone(status["last_error"])
+
+    def test_recovery_resets_status_without_notification(self) -> None:
+        for state, notified, cfg in [
+            ("HEALTHY", 0, self.cfg),
+            ("UNHEALTHY", 0, self.cfg),
+            ("UNHEALTHY", "invalid", self.cfg),
+            ("UNHEALTHY", 1, None),
+        ]:
+            with self.subTest(
+                state=state, notified=notified, configured=cfg is not None
+            ):
+                save_status(
+                    {
+                        "status": state,
+                        "consecutive_failures": "invalid",
+                        "last_error": "网络超时",
+                        "last_error_notified_at": notified,
+                    }
+                )
+                record_success(cfg)
+                self.recovery.assert_not_called()
+                status = load_status()
+                self.assertEqual(status["status"], "HEALTHY")
+                self.assertEqual(status["consecutive_failures"], 0)
+                self.assertIsNone(status["last_error"])
+                self.assertEqual(status["last_error_notified_at"], 0)
+
+    def test_recovery_push_failure_still_resets_status(self) -> None:
+        save_status({"status": "UNHEALTHY", "last_error_notified_at": 1})
+        self.recovery.side_effect = RequestException("offline")
+        with self.assertLogs("find-score", level="WARNING"):
+            record_success(self.cfg)
+        self.recovery.assert_called_once()
+        self.assertEqual(load_status()["status"], "HEALTHY")
+        self.assertEqual(load_status()["last_error_notified_at"], 0)
+
+
+class CheckFailureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(
+            patch("grade_monitor.storage.LOCK_FILE", directory / "check.lock")
+        )
+        self.enterContext(
+            patch("grade_monitor.storage.STATUS_FILE", directory / "status.json")
+        )
+        self.enterContext(patch("grade_monitor.__main__.configure_logging"))
+        self.enterContext(patch("grade_monitor.__main__.load_config", return_value={}))
+
+    def test_session_expiry_is_logged_and_recorded_under_lock(self) -> None:
+        def assert_locked(*_args):
+            with self.assertRaises(LockContentionError), instance_lock():
+                pass
+
+        error = SessionExpired("重新登录后会话仍无效")
+        with (
+            patch("grade_monitor.__main__.check_once", side_effect=error),
+            patch(
+                "grade_monitor.__main__.handle_failure", side_effect=assert_locked
+            ) as failure,
+            self.assertLogs("find-score", level="ERROR") as logs,
+        ):
+            self.assertEqual(main(), 1)
+        failure.assert_called_once_with(error, {})
+        self.assertEqual(logs.records[0].getMessage(), str(error))
+        self.assertIsNone(logs.records[0].exc_info)
+
+    def test_status_write_error_returns_failure(self) -> None:
+        with (
+            patch(
+                "grade_monitor.__main__.check_once", side_effect=RuntimeError("offline")
+            ),
+            patch("grade_monitor.health.save_status", side_effect=OSError("disk full")),
+            self.assertLogs("find-score", level="ERROR") as logs,
+        ):
+            self.assertEqual(main(), 1)
+            self.assertIn("disk full", logs.output[-1])
+
+    def test_lock_contention_skips_query_and_status_update(self) -> None:
+        with instance_lock(), patch("grade_monitor.__main__.check_once") as check:
+            self.assertEqual(main(), 0)
+        check.assert_not_called()
+        self.assertEqual(load_status(), {})
 
     def test_fetch_grades_wraps_repeated_session_expired(self) -> None:
-        client = MagicMock()
+        client = Mock()
         client.fetch_all_grades.side_effect = [
             SessionExpired("HTTP 302"),
-            SessionExpired("non-JSON response"),
+            SessionExpired("non-JSON"),
         ]
         client.login.return_value = True
-
         with self.assertRaisesRegex(SessionExpired, "重新登录后会话仍无效"):
             _fetch_grades(client)
-
-    @patch("grade_monitor.__main__.log")
-    @patch("grade_monitor.__main__.handle_failure")
-    @patch("grade_monitor.__main__.run_once")
-    @patch("grade_monitor.__main__.instance_lock")
-    @patch("grade_monitor.__main__.load_config")
-    @patch("grade_monitor.__main__.configure_logging")
-    def test_session_expired_is_logged_as_expected_error_without_traceback(
-        self,
-        _configure_logging: MagicMock,
-        load_config_mock: MagicMock,
-        _instance_lock: MagicMock,
-        run_once_mock: MagicMock,
-        handle_failure_mock: MagicMock,
-        log_mock: MagicMock,
-    ) -> None:
-        load_config_mock.return_value = {
-            "jwxt": {"username": "user", "password": "pwd"},
-            "bark": {"key": "test_key", "server": "https://api.day.app", "group": "Find-Score", "sound": "bell"},
-            "interval_minutes": 20,
-        }
-        err = SessionExpired("重新登录后会话仍无效 (non-JSON response)")
-        run_once_mock.side_effect = err
-
-        exit_code = main()
-
-        self.assertEqual(exit_code, 1)
-        log_mock.error.assert_called_once_with("%s", err)
-        log_mock.exception.assert_not_called()
-        handle_failure_mock.assert_called_once_with(err, load_config_mock.return_value)
 
 
 if __name__ == "__main__":

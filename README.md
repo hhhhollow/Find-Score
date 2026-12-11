@@ -137,6 +137,7 @@ uv run find-score config
 该命令只显示配置文件位置、有效性、脱敏后的学号、查询间隔和 Bark 的非敏感配置，不输出教务密码或 Bark key。
 
 `bark.server` 必须是 `https://` 地址。
+可选的 `bark.ttl` 接受非负整数，并随每条 Bark 推送发送。
 
 ### 导入 Cookie（触发风控验证时）
 
@@ -221,8 +222,9 @@ cookies.json         CAS cookies
 grades_cache.json    上一次成绩快照
 ca_intermediates.pem 自动通过 AIA 校验并缓存的中间 CA 证书
 grade_monitor.log    应用日志
+status.json          最近查询结果、连续失败次数与告警时间
 launchd.stderr.log   launchd 标准错误日志
-.grade_monitor.lock  防止查询任务重叠运行
+.grade_monitor.lock  串行执行查询、健康状态更新和 Cookie 文件修改
 ```
 
 运行时目录优先使用 `FIND_SCORE_HOME`；未设置时，使用含有 `config.json` 的源码项目目录，否则使用当前工作目录。可显式指定：
@@ -237,6 +239,7 @@ FIND_SCORE_HOME=/path/to/data find-score check
 grade_monitor/
 ├── cli.py        统一 CLI 入口与命令分发
 ├── __main__.py   单次查询、成绩比较、格式化、缓存
+├── health.py     查询健康状态、异常告警与恢复通知
 ├── config.py     单用户配置
 ├── session.py    CAS 登录与成绩 API
 ├── tls.py        严格 TLS 校验与自动 AIA 中间证书补全
