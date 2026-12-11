@@ -6,7 +6,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from typing import Literal
@@ -78,8 +78,60 @@ def _cache_key(grade: Grade) -> str:
     return f"{term}|{course}"
 
 
-def _snapshot(grades: Sequence[Grade]) -> dict[str, str]:
-    return {_cache_key(grade): str(grade.get("score", "")) for grade in grades}
+def _resolve_grade_entries(
+    grades: Sequence[Grade],
+    old_snapshot: Mapping[str, str] | None,
+) -> list[tuple[str, Grade]]:
+    groups: dict[str, list[tuple[int, Grade]]] = {}
+    for index, grade in enumerate(grades):
+        groups.setdefault(_cache_key(grade), []).append((index, grade))
+
+    resolved: dict[int, str] = {}
+    used_keys: set[str] = set()
+    for base_key, group in groups.items():
+        if len(group) == 1:
+            index, _ = group[0]
+            resolved[index] = base_key
+            used_keys.add(base_key)
+            continue
+
+        # Preserve an existing base_key entry so legacy caches do not re-alert.
+        legacy_index: int | None = None
+        if old_snapshot is not None and base_key in old_snapshot:
+            legacy_score = old_snapshot[base_key]
+            legacy_index = next(
+                (idx for idx, g in group if str(g.get("score", "")) == legacy_score),
+                None,
+            )
+            if legacy_index is None:
+                legacy_index = next(
+                    (
+                        idx
+                        for idx, g in group
+                        if not (
+                            str(g.get("WID") or "").strip()
+                            and f"{base_key}|{str(g.get('WID') or '').strip()}" in old_snapshot
+                        )
+                    ),
+                    group[0][0],
+                )
+            resolved[legacy_index] = base_key
+            used_keys.add(base_key)
+
+        for pos, (index, grade) in enumerate(group, start=1):
+            if index == legacy_index:
+                continue
+            wid = str(grade.get("WID") or "").strip()
+            candidate = f"{base_key}|{wid}" if wid else f"{base_key}#{pos}"
+            key = candidate
+            suffix = 2
+            while key in used_keys:
+                key = f"{candidate}#{suffix}"
+                suffix += 1
+            resolved[index] = key
+            used_keys.add(key)
+
+    return [(resolved[index], grade) for index, grade in enumerate(grades)]
 
 
 def load_cache() -> dict[str, str] | None:
@@ -207,8 +259,9 @@ def check_once(cfg: AppConfig | None = None, *, notify_always: bool = False) -> 
         if not grades:
             raise RuntimeError("成绩接口返回空列表")
 
-        new_snapshot = _snapshot(grades)
         old_snapshot = load_cache()
+        entries = _resolve_grade_entries(grades, old_snapshot)
+        new_snapshot = {key: str(grade.get("score", "")) for key, grade in entries}
         average = _weighted_average(grades)
 
         if old_snapshot is None:
@@ -229,9 +282,8 @@ def check_once(cfg: AppConfig | None = None, *, notify_always: bool = False) -> 
 
         new_grades: list[Grade] = []
         updated_grades: list[tuple[Grade, str]] = []
-        for grade in grades:
-            key = _cache_key(grade)
-            score = new_snapshot[key]
+        for key, grade in entries:
+            score = str(grade.get("score", ""))
             if key not in old_snapshot:
                 new_grades.append(grade)
             elif old_snapshot[key] != score:

@@ -235,7 +235,12 @@ def _parse_extensions(ext_wrapper_value: bytes) -> tuple[bool, tuple[str, ...]]:
                 bc_outer = _iter_tlv(payload, depth=5)
                 if len(bc_outer) == 1 and bc_outer[0][0] == 0x30:
                     bc_fields = _iter_tlv(bc_outer[0][2], depth=6)
-                    if bc_fields and bc_fields[0][0] == 0x01 and bc_fields[0][2] != b"\x00":
+                    if (
+                        bc_fields
+                        and bc_fields[0][0] == 0x01
+                        and len(bc_fields[0][2]) == 1
+                        and bc_fields[0][2] != b"\x00"
+                    ):
                         is_ca = True
             except Asn1Error:
                 pass
@@ -379,7 +384,7 @@ def is_valid_intermediate(cert: CertInfo, *, now: float | None = None) -> bool:
     if not cert.is_ca or cert.is_self_signed:
         return False
     check_time = time.time() if now is None else now
-    return cert.not_after is None or cert.not_after > check_time
+    return cert.not_after is not None and cert.not_after > check_time
 
 
 def _is_global_ip(raw_ip: str) -> bool:
@@ -389,7 +394,7 @@ def _is_global_ip(raw_ip: str) -> bool:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return ip.is_global
+    return ip.is_global and not ip.is_multicast
 
 
 def _is_safe_aia_url(url: str) -> bool:

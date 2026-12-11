@@ -7,11 +7,13 @@ import sys
 import time
 from collections.abc import Sequence
 from importlib.metadata import PackageNotFoundError, version
+from urllib.parse import urlsplit
 
 import requests
 
 from .__main__ import main as check_main
 from .config import ConfigError, load_config
+from .health import evaluate_health, format_health_status
 from .notify import send_bark
 from .service import main as service_main
 from .session import (
@@ -68,6 +70,11 @@ def _show_config() -> int:
         print(f"告警阈值: 连续失败 {threshold} 次")
     bark = cfg["bark"]
     print(f"Bark: {bark['server']} | {bark['group']} | {bark['sound']}")
+    heartbeat_url = cfg.get("heartbeat_url")
+    if heartbeat_url:
+        parsed_heartbeat = urlsplit(heartbeat_url)
+        origin = f"{parsed_heartbeat.scheme}://{parsed_heartbeat.netloc.rsplit('@', 1)[-1]}"
+        print(f"外部心跳: {origin}")
 
     try:
         status = load_status()
@@ -75,9 +82,8 @@ def _show_config() -> int:
         print(f"读取健康状态失败：{error}", file=sys.stderr)
         return 1
     if status:
-        state = status.get("status", "UNKNOWN")
-        icon = "🟢" if state == "HEALTHY" else "🔴"
-        print(f"健康状态: {icon} {state}")
+        health = evaluate_health(status, cfg["interval_minutes"])
+        print(f"健康状态: {format_health_status(health)}")
         if status.get("last_success_at"):
             print(f"上次成功: {status['last_success_at']}")
         if status.get("last_error"):

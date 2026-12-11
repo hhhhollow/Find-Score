@@ -8,8 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .config import ConfigError, load_config
-from .storage import BASE_DIR, LOG_FILE
+from .config import DEFAULT_INTERVAL_MINUTES, ConfigError, load_config
+from .health import evaluate_health, format_health_status
+from .storage import BASE_DIR, LOG_FILE, load_status
 
 LAUNCHD_LABEL = "com.hhhhollow.gradeMonitor"
 
@@ -136,6 +137,31 @@ def _definition_health(path: Path) -> tuple[bool, str]:
     return True, f"后台 Python: {configured_python}"
 
 
+def _print_monitor_health() -> bool:
+    try:
+        interval_minutes = load_config()["interval_minutes"]
+    except (ConfigError, OSError):
+        interval_minutes = DEFAULT_INTERVAL_MINUTES
+
+    try:
+        status = load_status()
+    except OSError as error:
+        print(f"健康状态: 🔴 读取失败（{error}）")
+        return False
+
+    if not status:
+        print("健康状态: ⚪ 尚无查询记录")
+        return True
+
+    health = evaluate_health(status, interval_minutes)
+    print(f"健康状态: {format_health_status(health)}")
+    if status.get("last_success_at"):
+        print(f"上次成功: {status['last_success_at']}")
+    if status.get("last_error"):
+        print(f"最近异常: {status['last_error']}")
+    return health.is_healthy
+
+
 def status_service() -> int:
     result = _run(["launchctl", "print", _target()], check=False)
     if result.stdout:
@@ -145,6 +171,7 @@ def status_service() -> int:
 
     healthy, health_message = _definition_health(definition_path)
     print(f"运行环境: {'✅' if healthy else '⚠️'} {health_message}")
+    monitor_healthy = _print_monitor_health()
 
     print("\n=== 最近日志 ===")
     try:
@@ -155,7 +182,7 @@ def status_service() -> int:
 
     if result.returncode != 0:
         return 3
-    return 0 if healthy else 1
+    return 0 if (healthy and monitor_healthy) else 1
 
 
 def main(argv: list[str] | None = None) -> int:

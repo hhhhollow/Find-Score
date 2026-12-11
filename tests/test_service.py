@@ -1,7 +1,12 @@
+import io
+import json
 import plistlib
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -95,6 +100,67 @@ class LaunchdRuntimeTests(unittest.TestCase):
                     service._service_python(),
                     Path(sys.executable).absolute(),
                 )
+
+    def test_status_service_returns_nonzero_when_stale_or_unhealthy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status_path = root / "status.json"
+            log_path = root / "grade_monitor.log"
+            loaded_ok = subprocess.CompletedProcess(["launchctl"], 0, stdout="", stderr="")
+            not_loaded = subprocess.CompletedProcess(["launchctl"], 3, stdout="", stderr="")
+
+            def run_status(launchctl_result: subprocess.CompletedProcess[str]) -> tuple[int, str]:
+                buf = io.StringIO()
+                with (
+                    patch.object(service, "_run", return_value=launchctl_result),
+                    patch.object(service, "_definition_health", return_value=(True, "ok")),
+                    patch.object(service, "load_config", return_value={"interval_minutes": 20}),
+                    patch.object(service, "LOG_FILE", log_path),
+                    patch("grade_monitor.storage.STATUS_FILE", status_path),
+                    redirect_stdout(buf),
+                ):
+                    return service.status_service(), buf.getvalue()
+
+            # Fresh install without status.json does not fail status
+            code, out = run_status(loaded_ok)
+            self.assertEqual(code, 0)
+            self.assertIn("尚无查询记录", out)
+
+            # Fresh HEALTHY status returns 0
+            status_path.write_text(
+                json.dumps(
+                    {
+                        "status": "HEALTHY",
+                        "last_success_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            code, out = run_status(loaded_ok)
+            self.assertEqual(code, 0)
+            self.assertIn("🟢 HEALTHY", out)
+
+            # Stale HEALTHY status returns 1
+            status_path.write_text(
+                json.dumps({"status": "HEALTHY", "last_success_at": "2020-01-01 00:00:00"}),
+                encoding="utf-8",
+            )
+            code, out = run_status(loaded_ok)
+            self.assertEqual(code, 1)
+            self.assertIn("🟡 STALE", out)
+
+            # Unloaded launchd keeps exit code 3
+            code, _ = run_status(not_loaded)
+            self.assertEqual(code, 3)
+
+            # UNHEALTHY status returns 1
+            status_path.write_text(
+                json.dumps({"status": "UNHEALTHY", "last_error": "网络超时"}),
+                encoding="utf-8",
+            )
+            code, out = run_status(loaded_ok)
+            self.assertEqual(code, 1)
+            self.assertIn("🔴 UNHEALTHY", out)
 
 
 if __name__ == "__main__":

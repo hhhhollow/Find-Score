@@ -19,6 +19,7 @@ from grade_monitor.session import (
     UntrustedUrlError,
     _build_session,
     is_trusted_url,
+    normalize_cookie_domain,
     redact_ticket,
 )
 
@@ -502,6 +503,44 @@ class SessionSecurityTests(unittest.TestCase):
         ):
             self.assertFalse(client._try_tgc_login())
         consume.assert_not_called()
+
+    def test_duplicate_tgc_and_cookie_info_do_not_crash_login(self) -> None:
+        client = JwxtSession("2024012345", "secret")
+        self.addCleanup(client.close)
+        client.session.cookies.set("TGC", "TGT-old", domain=".sso.bistu.edu.cn", path="/")
+        client.session.cookies.set("TGC", "TGT-new", domain="sso.bistu.edu.cn", path="/")
+        tgc_redirect = Mock(
+            status_code=302,
+            headers={
+                "Location": "https://jwxt.bistu.edu.cn/jwapp/sys/yjsrzfwapp/bistuLogin/casLogin.do?ticket=ST-999"
+            },
+        )
+        with (
+            patch.object(client.session, "get", return_value=tgc_redirect),
+            patch.object(client, "_consume_ticket", return_value=True) as consume,
+        ):
+            self.assertTrue(client._try_tgc_login())
+        consume.assert_called_once()
+
+        payload_old = urllib.parse.quote(json.dumps({"data": {"flowKey": "flow.old"}}))
+        payload_new = urllib.parse.quote(json.dumps({"data": {"flowKey": "flow.new"}}))
+        client.session.cookies.set("COOKIE_INFO", payload_old, domain=".sso.bistu.edu.cn", path="/")
+        client.session.cookies.set("COOKIE_INFO", payload_new, domain="sso.bistu.edu.cn", path="/login")
+        with patch.object(client.session, "get", return_value=Mock(status_code=200)):
+            self.assertEqual(client._fetch_sso_handshake(), "flow.new")
+
+    def test_normalize_cookie_domain_rejects_malformed_hosts(self) -> None:
+        for bad in (
+            "..bistu.edu.cn",
+            "jwxt.bistu.edu.cn.",
+            "evil.com/.bistu.edu.cn",
+            "a b.bistu.edu.cn",
+            "evil..bistu.edu.cn",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(normalize_cookie_domain(bad))
+        self.assertEqual(normalize_cookie_domain(".sso.bistu.edu.cn"), ".sso.bistu.edu.cn")
+        self.assertEqual(normalize_cookie_domain("jwxt.bistu.edu.cn"), "jwxt.bistu.edu.cn")
 
     def test_redact_ticket(self) -> None:
         self.assertEqual(

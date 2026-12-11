@@ -138,6 +138,8 @@ uv run find-score config
 
 `bark.server` 必须是 `https://` 地址。
 可选的 `bark.ttl` 接受非负整数，并随每条 Bark 推送发送。
+`config` 和 `status` 会根据 `last_success_at` 检查结果是否过期（默认阈值为 `3 × interval_minutes`，如 20 分钟间隔对应 60 分钟），超时将标为 `STALE`；`find-score status` 在状态过期或异常时返回非 0 退出码。
+如需监控整台主机是否离线，可在 `config.json` 顶层配置可选的 `heartbeat_url`（必须是 `https://` 地址，适配 Healthchecks.io、Uptime Kuma 等外部心跳监控），每次成功查询后会自动发送 GET 打卡；`config` 仅展示其域名而不泄露路径或 token。
 
 ### 导入 Cookie（触发风控验证时）
 

@@ -12,7 +12,7 @@ from typing import Any, TypedDict
 
 import requests
 from requests.adapters import BaseAdapter, HTTPAdapter
-from requests.cookies import RequestsCookieJar
+from requests.cookies import CookieConflictError, RequestsCookieJar
 from urllib3.util.retry import Retry
 
 from .crypto import encrypt_sm2
@@ -103,10 +103,15 @@ class UntrustedUrlError(requests.exceptions.InvalidURL):
     """Refused to send a request to a non-HTTPS or non-BISTU URL."""
 
 
+_DNS_HOST_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*$")
+
+
 def _is_trusted_host(host: str | None) -> bool:
     if not host:
         return False
-    host = host.lower().rstrip(".")
+    host = host.lower().removesuffix(".")
+    if not _DNS_HOST_RE.fullmatch(host):
+        return False
     return host == TRUSTED_DOMAIN or host.endswith("." + TRUSTED_DOMAIN)
 
 
@@ -134,7 +139,10 @@ def normalize_cookie_domain(domain: object) -> str | None:
     if not isinstance(domain, str):
         return None
     value = domain.strip().lower()
-    if not _is_trusted_host(value.lstrip(".")):
+    if value.startswith("..") or value.endswith("."):
+        return None
+    host = value.removeprefix(".")
+    if not _is_trusted_host(host):
         return None
     return value
 
@@ -348,6 +356,13 @@ class JwxtSession:
         ]
         atomic_write_json(self.cookies_path, data)
 
+    def _get_cookie(self, name: str) -> str | None:
+        try:
+            return self.session.cookies.get(name)
+        except CookieConflictError:
+            values = [cookie.value for cookie in self.session.cookies if cookie.name == name and cookie.value]
+            return values[-1] if values else None
+
     def _fetch_sso_handshake(self) -> str:
         """访问 SSO 登录页，提取 flowKey。"""
         try:
@@ -360,13 +375,13 @@ class JwxtSession:
         except requests.RequestException as err:
             raise SsoLoginError(f"访问 SSO 登录页失败: {err}") from err
 
-        cookie_info_raw = self.session.cookies.get("COOKIE_INFO")
+        cookie_info_raw = self._get_cookie("COOKIE_INFO")
         if not cookie_info_raw and response.status_code in (301, 302, 303, 307):
             loc = response.headers.get("Location")
             if loc:
                 try:
                     self.session.get(urllib.parse.urljoin(SSO_HOST, loc), timeout=REQUEST_TIMEOUT)
-                    cookie_info_raw = self.session.cookies.get("COOKIE_INFO")
+                    cookie_info_raw = self._get_cookie("COOKIE_INFO")
                 except requests.RequestException:
                     pass
 
@@ -508,7 +523,7 @@ class JwxtSession:
 
     def _try_tgc_login(self) -> bool:
         """若存在有效的 SSO TGC Cookie，直接换取 CAS Ticket 续期教务会话。"""
-        if not self.session.cookies.get("TGC"):
+        if not self._get_cookie("TGC"):
             return False
 
         self._clear_jwxt_cookies()

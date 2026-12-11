@@ -153,6 +153,25 @@ class TlsParserAndValidationTests(unittest.TestCase):
         )
         self.assertFalse(tls.is_valid_intermediate(expired, now=1700000000.0))
 
+        unparseable_expiry = tls.parse_x509_der(
+            _make_synthetic_cert_der(
+                subject_cn="Bad Expiry CA",
+                issuer_cn="Root CA",
+                not_after=b"not-a-time",
+                is_ca=True,
+            )
+        )
+        self.assertIsNone(unparseable_expiry.not_after)
+        self.assertFalse(tls.is_valid_intermediate(unparseable_expiry))
+
+        # 0-byte ASN.1 BOOLEAN in BasicConstraints must not be treated as CA=True
+        bad_bc_ext = _tlv(
+            0x30,
+            _oid(b"\x55\x1d\x13") + _tlv(0x04, _tlv(0x30, _tlv(0x01, b""))),
+        )
+        is_ca, _ = tls._parse_extensions(_tlv(0x30, bad_bc_ext))
+        self.assertFalse(is_ca)
+
     def test_extract_certs_supports_der_pem_and_pkcs7_der_and_ber(self) -> None:
         c1 = _make_synthetic_cert_der(subject_cn="Inter 1", issuer_cn="Inter 2", is_ca=True)
         c2 = _make_synthetic_cert_der(subject_cn="Inter 2", issuer_cn="Root", is_ca=True)
@@ -188,6 +207,8 @@ class TlsParserAndValidationTests(unittest.TestCase):
             "http://169.254.169.254/latest/meta-data",
             "http://[::1]/ca.crt",
             "http://[::ffff:127.0.0.1]/ca.crt",
+            "http://224.0.0.1/ca.crt",
+            "http://[ff02::1]/ca.crt",
         ]
         for url in blocked:
             self.assertFalse(tls._is_safe_aia_url(url), f"Expected blocked: {url}")

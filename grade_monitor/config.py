@@ -32,6 +32,7 @@ class AppConfig(TypedDict):
     interval_minutes: int
     alert_cooldown_hours: NotRequired[float]
     alert_failure_threshold: NotRequired[int]
+    heartbeat_url: NotRequired[str]
 
 
 class ConfigError(ValueError):
@@ -84,20 +85,31 @@ def _positive_float(value: object, field: str) -> float:
     return result
 
 
-def _bark_server(value: object) -> str:
-    server = _text(value, "bark.server").rstrip("/")
+def _https_url(
+    value: object,
+    field: str,
+    *,
+    allow_query: bool = False,
+    scheme_hint: str = "",
+) -> str:
+    url = _text(value, field)
+    if not allow_query:
+        url = url.rstrip("/")
+    if any(character.isspace() for character in url):
+        raise ConfigError(f"{field} 必须是有效的 https URL")
     try:
-        parsed = urlsplit(server)
+        parsed = urlsplit(url)
         port = parsed.port
     except ValueError as error:
-        raise ConfigError("bark.server 必须是有效的 https URL") from error
+        raise ConfigError(f"{field} 必须是有效的 https URL") from error
     if parsed.scheme.lower() != "https" or not parsed.hostname or port == 0:
-        raise ConfigError("bark.server 必须是有效的 https URL（明文 http 会泄露 Bark key 与成绩内容）")
+        raise ConfigError(f"{field} 必须是有效的 https URL{scheme_hint}")
     if parsed.username is not None or parsed.password is not None:
-        raise ConfigError("bark.server 不能包含用户名或密码")
-    if parsed.query or parsed.fragment:
-        raise ConfigError("bark.server 不能包含 query 或 fragment")
-    return server
+        raise ConfigError(f"{field} 不能包含用户名或密码")
+    if parsed.fragment or (not allow_query and parsed.query):
+        disallowed = "fragment" if allow_query else "query 或 fragment"
+        raise ConfigError(f"{field} 不能包含 {disallowed}")
+    return url
 
 
 def load_config(path: Path = CONFIG_FILE) -> AppConfig:
@@ -139,7 +151,11 @@ def load_config(path: Path = CONFIG_FILE) -> AppConfig:
         },
         "bark": {
             "key": key,
-            "server": _bark_server(bark.get("server", "https://api.day.app")),
+            "server": _https_url(
+                bark.get("server", "https://api.day.app"),
+                "bark.server",
+                scheme_hint="（明文 http 会泄露 Bark key 与成绩内容）",
+            ),
             "group": _text(bark.get("group", "Find-Score"), "bark.group"),
             "sound": _text(bark.get("sound", "bell"), "bark.sound"),
         },
@@ -155,4 +171,10 @@ def load_config(path: Path = CONFIG_FILE) -> AppConfig:
         if type(ttl) is not int or ttl < 0:
             raise ConfigError("bark.ttl 必须是非负整数")
         config["bark"]["ttl"] = ttl
+    if "heartbeat_url" in raw:
+        config["heartbeat_url"] = _https_url(
+            raw["heartbeat_url"],
+            "heartbeat_url",
+            allow_query=True,
+        )
     return config

@@ -1,13 +1,20 @@
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from requests import RequestException
 
 from grade_monitor.__main__ import _fetch_grades, main
-from grade_monitor.health import handle_failure, record_success
+from grade_monitor.health import (
+    evaluate_health,
+    format_health_status,
+    handle_failure,
+    record_success,
+)
+from grade_monitor.notify import send_heartbeat
 from grade_monitor.session import SessionExpired, SsoVerificationRequired
 from grade_monitor.storage import (
     LockContentionError,
@@ -28,6 +35,9 @@ class AlertDebouncingTests(unittest.TestCase):
         )
         self.recovery = self.enterContext(
             patch("grade_monitor.health.send_recovery", return_value=True)
+        )
+        self.heartbeat = self.enterContext(
+            patch("grade_monitor.health.send_heartbeat", return_value=True)
         )
         self.cfg = {
             "bark": {
@@ -163,6 +173,116 @@ class AlertDebouncingTests(unittest.TestCase):
         self.recovery.assert_called_once()
         self.assertEqual(load_status()["status"], "HEALTHY")
         self.assertEqual(load_status()["last_error_notified_at"], 0)
+
+    def test_record_success_triggers_optional_heartbeat_without_leaking_secret(self) -> None:
+        record_success(self.cfg)
+        self.heartbeat.assert_not_called()
+
+        secret_url = "https://hc-ping.com/secret-token-123?k=secret-q"
+        cfg_with_hb = self.cfg | {"heartbeat_url": secret_url}
+
+        record_success(cfg_with_hb)
+        self.heartbeat.assert_called_once_with(secret_url)
+
+        self.heartbeat.reset_mock()
+        self.heartbeat.return_value = False
+        with self.assertLogs("find-score", level="WARNING") as logs:
+            record_success(cfg_with_hb)
+        self.assertIn("hc-ping.com", logs.output[-1])
+        self.assertNotIn("secret-token-123", logs.output[-1])
+        self.assertNotIn("secret-q", logs.output[-1])
+        self.assertEqual(load_status()["status"], "HEALTHY")
+
+        self.heartbeat.side_effect = RequestException(f"failed for {secret_url}")
+        with self.assertLogs("find-score", level="WARNING") as logs:
+            record_success(cfg_with_hb)
+        self.assertNotIn("secret-token-123", logs.output[-1])
+        self.assertNotIn("secret-q", logs.output[-1])
+        self.assertEqual(load_status()["status"], "HEALTHY")
+
+
+class StalenessAndHeartbeatTests(unittest.TestCase):
+    def test_evaluate_health_detects_stale_and_missing_last_success(self) -> None:
+        now = datetime(2026, 12, 11, 19, 0, 0).timestamp()
+
+        fresh = evaluate_health(
+            {"status": "HEALTHY", "last_success_at": "2026-12-11 18:01:00"},
+            interval_minutes=20,
+            now=now,
+        )
+        self.assertTrue(fresh.is_healthy)
+        self.assertFalse(fresh.is_stale)
+        self.assertEqual(format_health_status(fresh), "🟢 HEALTHY")
+
+        at_threshold = evaluate_health(
+            {"status": "HEALTHY", "last_success_at": "2026-12-11 18:00:00"},
+            interval_minutes=20,
+            now=now,
+        )
+        self.assertFalse(at_threshold.is_healthy)
+        self.assertTrue(at_threshold.is_stale)
+        self.assertEqual(at_threshold.state, "STALE")
+        self.assertIn("60 分钟", format_health_status(at_threshold))
+
+        ancient = evaluate_health(
+            {"status": "HEALTHY", "last_success_at": "2020-01-01 00:00:00"},
+            interval_minutes=20,
+            now=now,
+        )
+        self.assertFalse(ancient.is_healthy)
+        self.assertTrue(ancient.is_stale)
+        self.assertIn("🟡 STALE", format_health_status(ancient))
+
+        for bad_ts in (None, "", "not-a-timestamp"):
+            with self.subTest(bad_ts=bad_ts):
+                missing = evaluate_health(
+                    {"status": "HEALTHY", "last_success_at": bad_ts},
+                    interval_minutes=20,
+                    now=now,
+                )
+                self.assertFalse(missing.is_healthy)
+                self.assertTrue(missing.is_stale)
+                self.assertEqual(missing.state, "STALE")
+
+        unhealthy_stale = evaluate_health(
+            {"status": "UNHEALTHY", "last_success_at": "2026-12-11 17:00:00"},
+            interval_minutes=20,
+            now=now,
+        )
+        self.assertFalse(unhealthy_stale.is_healthy)
+        self.assertTrue(unhealthy_stale.is_stale)
+        self.assertIn("🔴 UNHEALTHY", format_health_status(unhealthy_stale))
+        self.assertIn("60 分钟", format_health_status(unhealthy_stale))
+
+        tz_aware = evaluate_health(
+            {"status": "HEALTHY", "last_success_at": "2026-12-11T10:00:00Z"},
+            interval_minutes=20,
+            now=datetime.fromisoformat("2026-12-11T10:30:00+00:00").timestamp(),
+        )
+        self.assertTrue(tz_aware.is_healthy)
+
+    @patch("grade_monitor.notify.time.sleep")
+    @patch("requests.Session.get")
+    def test_send_heartbeat_behaviour(self, mock_get: Mock, mock_sleep: Mock) -> None:
+        self.assertFalse(send_heartbeat("http://hc-ping.com/abc"))
+        mock_get.assert_not_called()
+
+        ok_resp = Mock(status_code=200)
+        mock_get.return_value = ok_resp
+        self.assertTrue(send_heartbeat("https://hc-ping.com/abc"))
+        self.assertFalse(mock_get.call_args.kwargs["allow_redirects"])
+
+        mock_get.reset_mock()
+        mock_get.return_value = Mock(status_code=302)
+        self.assertFalse(send_heartbeat("https://hc-ping.com/abc", retries=2))
+        self.assertEqual(mock_get.call_count, 1)
+        mock_sleep.assert_not_called()
+
+        mock_get.reset_mock()
+        mock_get.side_effect = [RequestException("timeout"), Mock(status_code=204)]
+        self.assertTrue(send_heartbeat("https://hc-ping.com/abc", retries=2))
+        self.assertEqual(mock_get.call_count, 2)
+        mock_sleep.assert_called_once_with(1)
 
 
 class CheckFailureTests(unittest.TestCase):

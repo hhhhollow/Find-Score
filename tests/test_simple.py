@@ -46,13 +46,22 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["interval_minutes"], 10)
         self.assertEqual(cfg["alert_cooldown_hours"], 6.0)
         self.assertEqual(cfg["alert_failure_threshold"], 2)
+        self.assertNotIn("heartbeat_url", cfg)
 
-        self.raw.update(alert_cooldown_hours=2.5, alert_failure_threshold=3)
+        self.raw.update(
+            alert_cooldown_hours=2.5,
+            alert_failure_threshold=3,
+            heartbeat_url="https://status.example.com/api/push/tok?status=up&msg=OK",
+        )
         self.raw["bark"]["ttl"] = 600
         cfg = self.load()
         self.assertEqual(cfg["bark"]["ttl"], 600)
         self.assertEqual(cfg["alert_cooldown_hours"], 2.5)
         self.assertEqual(cfg["alert_failure_threshold"], 3)
+        self.assertEqual(
+            cfg["heartbeat_url"],
+            "https://status.example.com/api/push/tok?status=up&msg=OK",
+        )
 
     def test_invalid_alert_settings(self) -> None:
         for field, values in {
@@ -78,6 +87,21 @@ class ConfigTests(unittest.TestCase):
         ]:
             with self.subTest(bark=bark), self.assertRaisesRegex(ConfigError, message):
                 self.raw["bark"] = {"key": "abc"} | bark
+                self.load()
+
+    def test_invalid_heartbeat_url(self) -> None:
+        for value in (
+            "",
+            None,
+            123,
+            "http://hc-ping.com/abc",
+            "https://user:pass@hc-ping.com/abc",
+            "https://hc-ping.com/abc#frag",
+            "https://hc-ping.com/a b",
+            "https://:443",
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(ConfigError, "heartbeat_url"):
+                self.raw["heartbeat_url"] = value
                 self.load()
 
     def test_multi_user_config_is_rejected(self) -> None:
@@ -196,6 +220,74 @@ class CoreTests(unittest.TestCase):
         send_mock.return_value = False
         report_notify_failed = check_once(notify_always=True)
         self.assertIn("Bark 推送失败", report_notify_failed.summary)
+
+    @patch("grade_monitor.__main__._send", return_value=True)
+    @patch("grade_monitor.__main__.atomic_write_json")
+    @patch("grade_monitor.__main__.load_cache")
+    @patch("grade_monitor.__main__._fetch_grades")
+    @patch("grade_monitor.__main__.JwxtSession")
+    @patch("grade_monitor.__main__.load_config")
+    def test_duplicate_course_rows_in_same_term_are_not_dropped_or_duplicated(
+        self,
+        load_config_mock: MagicMock,
+        session_class: MagicMock,
+        fetch_grades_mock: MagicMock,
+        load_cache_mock: MagicMock,
+        write_json_mock: MagicMock,
+        send_mock: MagicMock,
+    ) -> None:
+        load_config_mock.return_value = {"jwxt": {"username": "2024012345", "password": "secret"}}
+        session_class.return_value.__enter__.return_value.login.return_value = True
+
+        regular = {
+            "_termCode": "2025-2026-2",
+            "courseNo": "CS101",
+            "courseName": "数据结构",
+            "WID": "W1",
+            "score": "55",
+        }
+        makeup = {
+            "_termCode": "2025-2026-2",
+            "courseNo": "CS101",
+            "courseName": "数据结构",
+            "WID": "W2",
+            "score": "75",
+        }
+
+        for order in ([makeup, regular], [regular, makeup]):
+            with self.subTest(first_wid=order[0]["WID"]):
+                write_json_mock.reset_mock()
+                send_mock.reset_mock()
+                load_cache_mock.return_value = {"2025-2026-2|CS101": "55"}
+                fetch_grades_mock.return_value = [dict(g) for g in order]
+
+                report = check_once()
+                self.assertEqual(report.status, "changed")
+                self.assertEqual(report.changed_count, 1)
+                self.assertIn("新成绩 1 门", report.summary)
+                self.assertIn("总成绩：75", report.summary)
+                self.assertNotIn("55 → 55", report.summary)
+                saved = write_json_mock.call_args.args[1]
+                self.assertEqual(
+                    saved,
+                    {"2025-2026-2|CS101": "55", "2025-2026-2|CS101|W2": "75"},
+                )
+
+                # Subsequent poll with both cached reports unchanged
+                load_cache_mock.return_value = saved
+                fetch_grades_mock.return_value = [dict(g) for g in order]
+                self.assertEqual(check_once().status, "unchanged")
+
+                # Score update on makeup row notifies only the makeup change
+                load_cache_mock.return_value = saved
+                updated_order = [
+                    dict(g, score="80") if g["WID"] == "W2" else dict(g) for g in order
+                ]
+                fetch_grades_mock.return_value = updated_order
+                updated = check_once()
+                self.assertEqual(updated.status, "changed")
+                self.assertEqual(updated.changed_count, 1)
+                self.assertIn("75 → 80", updated.summary)
 
     @patch("grade_monitor.__main__.record_success")
     @patch("grade_monitor.__main__.check_once")

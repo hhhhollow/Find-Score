@@ -16,7 +16,9 @@ class CliTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.cookie_path = Path(directory) / "cookies.json"
+        self.status_path = Path(directory) / "status.json"
         self.enterContext(patch.object(cli, "COOKIES_FILE", self.cookie_path))
+        self.enterContext(patch("grade_monitor.storage.STATUS_FILE", self.status_path))
         self.enterContext(patch("grade_monitor.storage.LOCK_FILE", Path(directory) / "check.lock"))
 
     def test_conflicting_cookie_actions_preserve_file(self) -> None:
@@ -75,6 +77,7 @@ class CliTests(unittest.TestCase):
                 "sound": "bell",
             },
             "interval_minutes": 20,
+            "heartbeat_url": "https://hc-ping.com/secret-heartbeat-token?k=secret-query",
         }
         output = io.StringIO()
         with (
@@ -85,8 +88,38 @@ class CliTests(unittest.TestCase):
 
         text = output.getvalue()
         self.assertIn("2024****45", text)
+        self.assertIn("https://hc-ping.com", text)
         self.assertNotIn("secret-password", text)
         self.assertNotIn("secret-bark-key", text)
+        self.assertNotIn("secret-heartbeat-token", text)
+        self.assertNotIn("secret-query", text)
+
+    def test_config_marks_stale_status_without_green_healthy(self) -> None:
+        config = {
+            "jwxt": {"username": "2024012345", "password": "secret-password"},
+            "bark": {
+                "key": "secret-bark-key",
+                "server": "https://api.day.app",
+                "group": "Find-Score",
+                "sound": "bell",
+            },
+            "interval_minutes": 20,
+        }
+        self.status_path.write_text(
+            json.dumps({"status": "HEALTHY", "last_success_at": "2020-01-01 00:00:00"}),
+            encoding="utf-8",
+        )
+        output = io.StringIO()
+        with (
+            patch.object(cli, "load_config", return_value=config),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(cli.main(["config"]), 0)
+
+        text = output.getvalue()
+        self.assertIn("🟡 STALE", text)
+        self.assertIn("60 分钟", text)
+        self.assertNotIn("🟢 HEALTHY", text)
 
     def test_logs_show_requested_tail(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
