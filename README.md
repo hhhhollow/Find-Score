@@ -1,6 +1,6 @@
 # Find-Score
 
-北京信息科技大学（BISTU）单用户成绩监控工具。Go 编译的独立命令行程序，支持 macOS 的 Apple Silicon 和 Intel 机型。运行时无需安装 Python、uv 或 Go。
+北京信息科技大学（BISTU）单用户成绩监控工具。使用 Go 编写，支持 Apple Silicon 和 Intel Mac。下载对应机型的可执行文件并配置账号即可运行，无需安装额外的运行环境。
 
 每次查询后程序退出，由当前用户的 launchd 定时启动。通过 Bark 推送新成绩、成绩变更、异常和恢复通知。
 
