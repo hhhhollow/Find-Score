@@ -1,38 +1,21 @@
 # Find-Score
 
-北京信息科技大学（BISTU）成绩监控 CLI。
+北京信息科技大学（BISTU）单用户成绩监控工具。Go 编译的独立命令行程序，支持 macOS 的 Apple Silicon 和 Intel 机型。运行时无需安装 Python、uv 或 Go。
 
-程序负责登录教务系统、查询成绩、与本地缓存比较，并在发现新成绩或成绩变化时通过 **Bark** 推送。
-
-## 特点
-
-- Python 3.13
-- 单用户
-- Bark-only
-- 统一 `find-score` 命令行入口
-- macOS launchd 定时执行
-- 每轮查询完成后退出，不常驻 Python
-- cookies 持久化，失效后自动重新登录
-- 成绩接口自动分页
-- Bark 发送失败时不更新成绩缓存，下次查询会重新通知
-- 本地缓存与 cookies 使用 `0600` 权限
-
-## 环境要求
-
-- macOS
-- `uv`
-- Python 3.13
-- Bark
-
-仓库中的 `.python-version` 已固定为 Python 3.13。
+每次查询后程序退出，由当前用户的 launchd 定时启动。通过 Bark 推送新成绩、成绩变更、异常和恢复通知。
 
 ## 安装
 
-```bash
-uv sync --frozen
+在 [Releases](https://github.com/hhhhollow/Find-Score/releases) 选择同一版本的 `SHA256SUMS` 和对应架构的文件。在下载目录执行以下命令。Apple Silicon 选择 `arm64`，Intel 选择 `amd64`。
+
+```sh
+arch=arm64
+grep "  find-score-darwin-$arch\$" SHA256SUMS | shasum -a 256 -c - &&
+  install -m 755 "find-score-darwin-$arch" ./find-score
+./find-score --version
 ```
 
-创建项目根目录下的 `config.json`：
+将 `find-score` 放在长期保留的目录里。首次运行前，在同一目录创建 `config.json`，替换示例中的学号、密码和 Bark key。
 
 ```json
 {
@@ -50,213 +33,72 @@ uv sync --frozen
 }
 ```
 
-保护配置文件：
-
-```bash
+```sh
 chmod 600 config.json
+./find-score config
+./find-score check --manual
+./find-score start
+./find-score status
 ```
 
-`interval_minutes` 是自动查询间隔，单位为分钟。
+首次查询成功会发送初始化通知并保存成绩基线。以后只通知新增或变更的成绩。初始化或成绩推送失败时，程序保留原缓存，下次重试。
 
-## 统一 CLI
+### 从 2.x 升级
 
-查看帮助：
-
-```bash
-uv run find-score --help
-```
-
-### 查询成绩
-
-```bash
-uv run find-score check
-```
-
-手动立即查询并向标准输出打印结果摘要（适合通过 SSH / iOS 快捷指令一键触发）：
-
-```bash
-uv run find-score check --manual
-```
-
-如果希望在无新成绩时也发送一条 Bark 回执通知，可加上 `--notify-always`：
-
-```bash
-uv run find-score check --manual --notify-always
-```
-
-为兼容原来的用法，直接执行下面的命令仍然等价于 `check`：
-
-```bash
-uv run find-score
-```
-
-首次运行会读取当前全部成绩作为基线，并通过 Bark 发送初始化通知。
-
-### 后台任务
-
-```bash
-uv run find-score start
-uv run find-score status
-uv run find-score restart
-uv run find-score stop
-uv run find-score render
-```
-
-`start` 会生成并加载：
-
-```text
-~/Library/LaunchAgents/com.hhhhollow.gradeMonitor.plist
-```
-
-任务设置了 `RunAtLoad`，加载后会立即执行一次，之后按配置的间隔继续执行。
-
-两次查询之间 launchd 显示进程当前没有运行是正常的，因为 Find-Score 是定时启动的 one-shot 任务，而不是常驻服务。
-
-### 查看日志
-
-默认查看最后 30 行：
-
-```bash
-uv run find-score logs
-```
-
-指定行数：
-
-```bash
-uv run find-score logs -n 100
-```
-
-`-n 0` 表示输出全部日志。
-
-### 检查配置
-
-```bash
-uv run find-score config
-```
-
-该命令只显示配置文件位置、有效性、脱敏后的学号、查询间隔和 Bark 的非敏感配置，不输出教务密码或 Bark key。
-
-`bark.server` 必须是 `https://` 地址。
-可选的 `bark.ttl` 接受非负整数，并随每条 Bark 推送发送。
-`config` 和 `status` 会根据 `last_success_at` 检查结果是否过期（默认阈值为 `3 × interval_minutes`，如 20 分钟间隔对应 60 分钟），超时将标为 `STALE`；`find-score status` 在状态过期或异常时返回非 0 退出码。
-如需监控整台主机是否离线，可在 `config.json` 顶层配置可选的 `heartbeat_url`（必须是 `https://` 地址，适配 Healthchecks.io、Uptime Kuma 等外部心跳监控），每次成功查询后会自动发送 GET 打卡；`config` 仅展示其域名而不泄露路径或 token。
-
-### 导入 Cookie（触发风控验证时）
-
-在浏览器中登录教务系统后，复制 Cookie，然后交互粘贴或通过管道导入：
-
-```bash
-uv run find-score cookie -i        # 回车后粘贴
-pbpaste | uv run find-score cookie -i
-```
-
-出于安全考虑，不支持把 Cookie 直接写在命令行参数里（会留在 shell 历史和进程列表中）。Cookie 的 domain 必须属于 `bistu.edu.cn`，所有 Cookie 只会通过 HTTPS 发送到 `*.bistu.edu.cn`。
-
-### 查看版本
-
-```bash
-uv run find-score --version
-```
-
-## 安装为全局 CLI
-
-如果希望离开项目目录后也能直接执行，在包含 `config.json` 的项目根目录运行：
-
-```bash
-uv tool install .
-export FIND_SCORE_HOME="$PWD"
-```
-
-要让新终端也生效，将 `export FIND_SCORE_HOME="/项目的绝对路径"` 加入 `~/.zshrc`。全局安装不会复制配置文件。
-
-之后可以直接使用：
-
-```bash
-find-score check
-find-score status
-find-score logs
-```
-
-## Mac mini 长期运行注意事项
-
-当前使用的是 **LaunchAgent**，因此：
-
-- Mac mini 应避免进入系统睡眠，否则定时任务可能无法按预期间隔执行。
-- 当前 macOS 用户需要保持登录；注销后 LaunchAgent 不会继续运行。
-- Mac 重启并重新登录该用户后，LaunchAgent 会重新加载并执行。
+1. 备份原来的运行目录。如果已经启用旧版定时任务，先用旧版的 `stop` 命令停止任务。
+2. 将新版 `find-score` 放入原目录。保留原来的配置、Cookie、成绩缓存和健康记录。
+3. 执行 `./find-score config` 和 `./find-score check --manual`。确认结果后按需执行 `./find-score start`，用新的可执行文件路径注册任务。
+4. SSH 或快捷指令直接调用可执行文件的绝对路径，例如 `/path/to/find-score check --manual`。移除旧命令前缀。
 
 ## 常用命令
 
-```bash
-# 安装 / 同步锁定依赖
-uv sync --frozen
+| 命令 | 功能 |
+| --- | --- |
+| `./find-score` 或 `./find-score check` | 执行一次查询 |
+| `./find-score check --manual` | 输出摘要，并在其他查询占用锁时最多等待 15 秒 |
+| `./find-score check --manual --notify-always` | 无变化时也发送 Bark 回执 |
+| `./find-score test-notify` | 发送一条不含成绩的测试通知 |
+| `./find-score start` | 写入并加载 LaunchAgent，立即查询一次 |
+| `./find-score restart` | 重新生成并加载任务，适用于间隔或安装路径变更 |
+| `./find-score status` | 检查任务定义和健康状态，显示最近 15 行日志 |
+| `./find-score stop` | 卸载任务并移除定义文件，保留运行数据 |
+| `./find-score render` | 预览 launchd plist |
+| `./find-score logs -n 50` | 查看最近 50 行日志，默认 30 行，0 表示全部 |
+| `./find-score config` | 检查配置，显示脱敏学号和健康状态 |
+| `./find-score cookie` | 查看 Cookie 名称和更新时间 |
+| `./find-score cookie -i` | 交互导入，验证成功后才覆盖会话 |
+| `./find-score cookie --clear` | 清理会话，下次查询重新登录 |
+| `./find-score --help`、`./find-score --version` | 查看帮助、版本 |
 
-# 手动检查一次
-uv run find-score check
+任务文件位于 `~/Library/LaunchAgents/com.hhhhollow.gradeMonitor.plist`。两次查询之间进程退出是正常现象。请保持 macOS 用户登录，避免主机睡眠。任务未加载时 `status` 返回 3，已加载但配置过期、监控异常或上次查询过久时返回 1。参数错误返回 2。
 
-# 启动 launchd 定时任务
-uv run find-score start
+## 配置和数据
 
-# 查看任务状态和最近日志
-uv run find-score status
+运行目录依次选择 `FIND_SCORE_HOME`、包含 `config.json` 的可执行文件所在目录、当前工作目录。全局安装时可以把程序放进 PATH，并显式指定数据目录。
 
-# 重新生成配置并重启任务
-uv run find-score restart
-
-# 停止并删除任务
-uv run find-score stop
-
-# 查看生成的 launchd plist
-uv run find-score render
-
-# 查看应用日志
-uv run find-score logs -n 50
-
-# 检查配置
-uv run find-score config
+```sh
+export FIND_SCORE_HOME="$HOME/Find-Score"
+find-score check --manual
 ```
 
-## 运行时文件
+- `interval_minutes` 默认 20 分钟。距上次成功达到三个查询间隔时，原健康状态会变为 `STALE`。
+- `alert_failure_threshold` 默认连续失败 2 次后告警。风控验证会立即触发首次告警。`alert_cooldown_hours` 默认 6 小时。已告警的故障恢复后发送恢复通知。
+- `bark.server` 必须使用 HTTPS。可选的 `bark.ttl` 为非负整数。
+- 可选的 `heartbeat_url` 必须为 HTTPS 地址，允许查询参数。每次成功查询后发送一次 GET 心跳。心跳失败记入日志。
+- `cookies.json` 保存登录会话。过期后优先用 TGC 续期，再尝试 SM2 密码登录。若需人工验证，在浏览器登录后通过 `pbpaste | ./find-score cookie -i` 导入 Cookie。支持请求头字符串、JSON 对象和数组。请勿将 Cookie 放在命令行参数中。
+- 会话请求限定为学校域名下的 HTTPS 地址。缺少中间证书时，程序可通过 AIA 补全证书链，并将经过验证的中间证书缓存到 `ca_intermediates.pem`。信任根来自系统。
+- `grades_cache.json` 保存成绩快照，`status.json` 记录健康状态和告警时间。`.grade_monitor.lock` 用于串行执行查询和 Cookie 修改。日志保存在 `grade_monitor.log` 和 `launchd.stderr.log`。
+- 本地配置包含明文凭据，请仅允许本人读取。新建的运行数据文件使用 `0600` 权限。请勿上传整个运行目录。
 
-```text
-config.json          配置
-cookies.json         CAS cookies
-grades_cache.json    上一次成绩快照
-ca_intermediates.pem 自动通过 AIA 校验并缓存的中间 CA 证书
-grade_monitor.log    应用日志
-status.json          最近查询结果、连续失败次数与告警时间
-launchd.stderr.log   launchd 标准错误日志
-.grade_monitor.lock  串行执行查询、健康状态更新和 Cookie 文件修改
+## 开发和发布
+
+从源码构建需要 Go 1.26 或更高版本。测试使用模拟接口和临时目录，不需要真实账号。
+
+```sh
+go mod verify
+go vet ./...
+go test -race -cover ./...
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o find-score .
 ```
 
-运行时目录优先使用 `FIND_SCORE_HOME`；未设置时，使用含有 `config.json` 的源码项目目录，否则使用当前工作目录。可显式指定：
-
-```bash
-FIND_SCORE_HOME=/path/to/data find-score check
-```
-
-## 项目结构
-
-```text
-grade_monitor/
-├── cli.py        统一 CLI 入口与命令分发
-├── __main__.py   单次查询、成绩比较、格式化、缓存
-├── health.py     查询健康状态、异常告警与恢复通知
-├── config.py     单用户配置
-├── session.py    CAS 登录与成绩 API
-├── tls.py        严格 TLS 校验与自动 AIA 中间证书补全
-├── notify.py     Bark 推送
-├── service.py    macOS launchd 管理
-├── storage.py    运行时路径与原子 JSON 写入
-└── crypto.py     CAS 密码加密
-```
-
-## 测试和代码检查
-
-运行单元测试：
-
-```bash
-uv run python -m unittest discover -s tests -v
-```
-
-CI 还会执行 Ruff、Pyright 和 coverage，并使用 `uv sync --frozen` 验证锁文件部署路径。
+CI 在 macOS 和 Linux 上执行测试与构建。推送形如 `v3.0.0` 的版本标签后，发布工作流在测试通过后构建两个 macOS 版本及 `SHA256SUMS`，并创建 GitHub Release。

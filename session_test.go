@@ -1,0 +1,368 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/emmansun/gmsm/sm2"
+)
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func response(r *http.Request, code int, body string) *http.Response {
+	return &http.Response{Request: r, Header: http.Header{"Content-Type": {"application/json"}}, StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func TestSM2(t *testing.T) {
+	key, err := sm2.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	point, err := sm2.PublicKeyToECDH(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := point.Bytes()
+	for _, data := range [][]byte{pub, pub[1:]} {
+		k := base64.StdEncoding.EncodeToString(data)
+		a, err := encryptSM2("p@ss-中文", k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := encryptSM2("p@ss-中文", k)
+		if err != nil || a == b {
+			t.Fatal("encryption requires fresh randomness")
+		}
+		raw, err := base64.StdEncoding.DecodeString(a)
+		if err != nil || len(raw) != 96+len("p@ss-中文") {
+			t.Fatal("cipher format")
+		}
+		plain, err := sm2.Decrypt(key, append([]byte{4}, raw...))
+		if err != nil || string(plain) != "p@ss-中文" {
+			t.Fatal("round trip", err)
+		}
+	}
+	for _, k := range []string{"", "bad!!", "YWJj", base64.StdEncoding.EncodeToString(make([]byte, 64))} {
+		if _, err := encryptSM2("password", k); err == nil {
+			t.Fatal("accepted bad key")
+		}
+	}
+	if _, err := encryptSM2("", base64.StdEncoding.EncodeToString(pub)); err == nil {
+		t.Fatal("empty password")
+	}
+}
+
+func TestSessionBoundaries(t *testing.T) {
+	s := newSession(nil)
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) { t.Fatal("unexpected network"); return nil, nil })
+	for _, target := range []string{"http://sso.bistu.edu.cn", "https://evil.test", "https://bistu.edu.cn.evil.test", "https://badbistu.edu.cn", "https://u@jwxt.bistu.edu.cn", "https://x.bistu.edu.cn:80", "https://x..bistu.edu.cn", "https://x.bistu.edu.cn:bad"} {
+		if err := s.consume(target + "?ticket=SECRET"); err == nil || strings.Contains(err.Error(), "SECRET") {
+			t.Fatal("unsafe target", target)
+		}
+	}
+	for _, raw := range []string{"", "[]", "{}", "bad", `[{"name":"a"}]`, `[{"value":"x"}]`, `[{"name":"a","value":null}]`} {
+		if _, err := parseCookies(raw, true); err == nil {
+			t.Fatal("accepted invalid cookie", raw)
+		}
+	}
+	for _, domain := range []string{"", "..bistu.edu.cn", "bistu.edu.cn.", "a..bistu.edu.cn", "evil.test", "a b.bistu.edu.cn", "evil.com/.bistu.edu.cn"} {
+		raw := fmt.Sprintf(`[{"name":"a","value":"1","domain":%q}]`, domain)
+		if _, err := parseCookies(raw, true); err == nil {
+			t.Fatal(domain)
+		}
+		if cs, _ := parseCookies(raw, false); len(cs) != 0 {
+			t.Fatal(domain)
+		}
+	}
+	for _, raw := range []string{"a=b=c; z=1", `{"a":"b=c","z":"1"}`, `[{"name":"a","value":"b=c","secure":false},{"name":"z","value":"1"}]`} {
+		cs, err := parseCookies(raw, true)
+		if err != nil || len(cs) != 2 {
+			t.Fatal(err)
+		}
+		j := newJar(cs)
+		if j.value("a") != "b=c" || !j.entries[0].Secure {
+			t.Fatal("bad cookie")
+		}
+		for _, raw := range []string{"http://" + jwHost, "https://evil.test"} {
+			u, _ := url.Parse(raw)
+			if len(j.Cookies(u)) != 0 {
+				t.Fatal("cookie leak")
+			}
+		}
+	}
+}
+
+func TestLogin(t *testing.T) {
+	for _, mode := range []string{"password", "renew", "fallback", "captcha", "mfa", "rejected", "foreign", "wronghost", "noinfo", "noflow", "badkey", "badcontext", "no-retry", "redirect"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			var c config
+			c.JWXT.Username = "test"
+			c.JWXT.Password = "fake"
+			s := newSession(nil)
+			if mode == "renew" || mode == "fallback" {
+				s.Jar = newJar([]cookie{{"TGC", "a", ".sso.bistu.edu.cn", "/", true}, {"TGC", "b", "sso.bistu.edu.cn", "/", true}})
+			}
+			submissions := 0
+			s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if !trusted(r.URL) {
+					t.Fatal("untrusted request")
+				}
+				reply := func(code int, body string) (*http.Response, error) { return response(r, code, body), nil }
+				redirect := func(target string) (*http.Response, error) {
+					resp := response(r, 302, "")
+					resp.Header.Set("Location", target)
+					return resp, nil
+				}
+				switch r.URL.Path {
+				case "/login":
+					if _, err := r.Cookie("TGC"); err == nil {
+						if mode == "renew" {
+							return redirect(jw + "/cas?ticket=SECRET")
+						}
+						return redirect("https://evil.test/?ticket=SECRET")
+					}
+					if mode == "noinfo" {
+						return reply(200, "")
+					}
+					info := `{"data":{"flowKey":"flow"}}`
+					if mode == "captcha" {
+						info = `{"data":{"captcha":true}}`
+					}
+					if mode == "noflow" {
+						info = `{"data":{}}`
+					}
+					resp := response(r, 200, "")
+					resp.Header.Add("Set-Cookie", "COOKIE_INFO="+url.PathEscape(info)+"; Path=/")
+					return resp, nil
+				case "/api/reset/rules":
+					if mode == "badkey" {
+						return reply(200, `{"code":200}`)
+					}
+					return reply(200, `{"code":200,"data":{"encrypt":{"publicKey":"BN6l0mvj55Fvvas/vgLD8/xYTA9Ni1+zsKivNpJJ1Scw7th3Wr3ZH/+GnF/rdULFRQR7Zs05t9Zz7z5MbQlvnm0="}}}`)
+				case "/username-password/login":
+					submissions++
+					var data map[string]string
+					if json.NewDecoder(r.Body).Decode(&data) != nil || data["flowKey"] != "flow" || len(data["password"]) < 100 {
+						t.Fatal("bad submission")
+					}
+					switch mode {
+					case "mfa":
+						return reply(200, `{"code":1,"data":{"mfa":1}}`)
+					case "rejected":
+						return reply(200, `{"code":1,"msg":"SECRET"}`)
+					case "no-retry":
+						return reply(503, "")
+					case "foreign":
+						return reply(200, `{"code":666666,"data":{"service":"https://evil.test/"}}`)
+					}
+					return reply(200, `{"code":666666,"data":{"service":"/ticket"}}`)
+				case "/ticket":
+					if mode == "wronghost" {
+						return reply(200, "")
+					}
+					if mode == "redirect" {
+						return redirect("http://evil.test/?ticket=SECRET")
+					}
+					return redirect(jw + "/cas?ticket=SECRET")
+				case "/cas":
+					resp := response(r, 200, "")
+					resp.Header.Set("Set-Cookie", "_WEU=token; Path=/")
+					return resp, nil
+				case "/jwapp/sys/cjzhcxapp/*default/index.do":
+					if mode == "badcontext" {
+						return reply(302, "")
+					}
+					return reply(200, "")
+				}
+				t.Fatalf("unknown request %s", r.URL.Path)
+				return nil, nil
+			})
+			err := s.login(c)
+			if submissions > 1 || mode == "renew" && submissions > 0 {
+				t.Fatal("unsafe submission count")
+			}
+			if mode == "captcha" || mode == "mfa" {
+				if !errors.Is(err, verification) {
+					t.Fatal(err)
+				}
+			}
+			if slices.Contains([]string{"password", "renew", "fallback"}, mode) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				var cs []cookie
+				if err = readJSON(cookieFile, &cs); err != nil || newJar(cs).value("_WEU") != "token" {
+					t.Fatal("did not persist session")
+				}
+			} else {
+				if err == nil || strings.Contains(err.Error(), "SECRET") {
+					t.Fatal("failure not handled safely")
+				}
+				if _, err = os.Stat(cookieFile); !os.IsNotExist(err) {
+					t.Fatal("saved failed session")
+				}
+			}
+		})
+	}
+}
+
+func TestPages(t *testing.T) {
+	for _, mode := range []string{"empty", "invalid", "missing", "nonobject", "null", "expired", "html", "error", "retry", "pages", "repeat", "details"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newSession(nil)
+			count := 0
+			s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				count++
+				if r.Method != "POST" {
+					t.Fatal("not POST")
+				}
+				code, body := 200, `{"code":"0","datas":{"cxwdcj":{"rows":[]}}}`
+				switch mode {
+				case "invalid":
+					body = "bad"
+				case "missing":
+					body = `{"code":"0"}`
+				case "nonobject":
+					body = strings.Replace(body, "[]", "[1]", 1)
+				case "null":
+					body = strings.Replace(body, "[]", "[null]", 1)
+				case "expired":
+					code = 401
+				case "html":
+					resp := response(r, 200, "")
+					resp.Header.Set("Content-Type", "text/html")
+					return resp, nil
+				case "error":
+					code = 500
+				case "retry":
+					if count == 1 {
+						code = 503
+					}
+				case "pages", "repeat":
+					if r.FormValue("pageNumber") != fmt.Sprint(count) || r.FormValue("pageSize") != "200" {
+						t.Fatal("bad paging")
+					}
+					row := `{"KCH":"A","XSZCJ":80,"FXCJ":true}`
+					rows := "[" + strings.Repeat(row+",", 199) + row + "]"
+					if mode == "pages" && count == 2 {
+						rows = "[" + row + "]"
+					}
+					body = strings.Replace(body, "[]", rows, 1)
+				case "details":
+					body = `{"code":"0","datas":{"details":{"itemScores":[{"code":"PSCJ","value":88},{"code":"QMCJ","value":"90"}]}}}`
+				}
+				return response(r, code, body), nil
+			})
+			if mode == "details" {
+				g := grade{ID: "id", Items: true}
+				s.details(&g)
+				if g.Usual != "88" || g.Final != "90" {
+					t.Fatal(g)
+				}
+				return
+			}
+			gs, err := s.pages()
+			switch mode {
+			case "empty":
+				if err != nil || len(gs) != 0 {
+					t.Fatal(err)
+				}
+			case "pages":
+				if err != nil || len(gs) != 201 || gs[200].Score != "80" || !gs[0].Items {
+					t.Fatal(err)
+				}
+			case "repeat":
+				if count != 2 || err == nil {
+					t.Fatal("pagination loop")
+				}
+			case "expired", "html":
+				if !errors.Is(err, expired) {
+					t.Fatal(err)
+				}
+			case "retry":
+				if count != 2 || err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err == nil {
+					t.Fatal("accepted invalid data")
+				}
+			}
+		})
+	}
+}
+
+func TestFetchSession(t *testing.T) {
+	for _, mode := range []string{"reuse", "expired", "expired-again", "offline"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := saveJSON(cookieFile, []cookie{{"TGC", "t", "sso.bistu.edu.cn", "/", true}, {"_WEU", "old", jwHost, "/", true}}); err != nil {
+				t.Fatal(err)
+			}
+			s := newSession(nil)
+			queries, logins := 0, 0
+			s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/login":
+					logins++
+					resp := response(r, 302, "")
+					resp.Header.Set("Location", jw+"/cas?ticket=mock")
+					return resp, nil
+				case "/cas":
+					resp := response(r, 200, "")
+					resp.Header.Set("Set-Cookie", "_WEU=fresh; Path=/")
+					return resp, nil
+				case "/jwapp/sys/cjzhcxapp/*default/index.do":
+					return response(r, 200, ""), nil
+				case "/jwapp/sys/cjzhcxapp/modules/wdcj/cxwdcj.do":
+					queries++
+					ck, err := r.Cookie("_WEU")
+					if err != nil || queries == 1 && ck.Value != "old" || queries == 2 && ck.Value != "fresh" {
+						t.Fatal("wrong cookie")
+					}
+					if mode == "offline" {
+						return response(r, 500, ""), nil
+					}
+					if mode == "expired-again" || mode == "expired" && queries == 1 {
+						return response(r, 302, ""), nil
+					}
+					return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"WID":"a","XSZCJ":"90"}]}}}`), nil
+				default:
+					t.Fatal("unexpected request")
+					return nil, nil
+				}
+			})
+			gs, err := s.fetch(config{})
+			switch mode {
+			case "reuse":
+				if err != nil || logins != 0 || len(gs) != 1 {
+					t.Fatal(err)
+				}
+			case "offline":
+				if err == nil || logins != 0 {
+					t.Fatal("spurious login")
+				}
+			case "expired":
+				if err != nil || logins != 1 || len(gs) != 1 {
+					t.Fatal(err)
+				}
+			case "expired-again":
+				if !errors.Is(err, expired) || logins != 1 || queries != 2 {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}

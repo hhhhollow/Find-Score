@@ -8,16 +8,11 @@ ca_intermediates.pem
 *.log.*
 launchd.stderr.log
 
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-*.egg-info/
+/find-score
+*.test
+coverage.out
 dist/
 build/
-.coverage
-.coverage.*
-htmlcov/
 
 .DS_Store
 .vscode/
