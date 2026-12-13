@@ -15,6 +15,8 @@ grep "  find-score-darwin-$arch\$" SHA256SUMS | shasum -a 256 -c - &&
 ./find-score --version
 ```
 
+若通过浏览器下载后首次运行被 macOS Gatekeeper 拦截，可先在确认校验和无误后执行 `xattr -d com.apple.quarantine ./find-score`。
+
 将 `find-score` 放在长期保留的目录里。首次运行前，在同一目录创建 `config.json`，替换示例中的学号、密码和 Bark key。
 
 ```json

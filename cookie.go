@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,10 +13,13 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/term"
 )
+
+const maxCookieInputBytes = 1 << 20
 
 var campus = regexp.MustCompile(`^([a-z0-9-]+\.)*bistu\.edu\.cn$`)
 
@@ -63,10 +67,18 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 		if json.Unmarshal([]byte(raw), &m) != nil {
 			return nil, errCookie
 		}
-		for k, v := range m {
-			entries = append(entries, cookie{k, v, jwHost, "/", true})
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			entries = append(entries, cookie{k, m[k], jwHost, "/", true})
 		}
 	case importing:
+		if len(raw) >= len("cookie:") && strings.EqualFold(raw[:len("cookie:")], "cookie:") {
+			raw = strings.TrimSpace(raw[len("cookie:"):])
+		}
 		for _, part := range strings.Split(raw, ";") {
 			if k, v, ok := strings.Cut(part, "="); ok {
 				entries = append(entries, cookie{k, strings.TrimSpace(v), jwHost, "/", true})
@@ -82,7 +94,7 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 		if c.Path == "" {
 			c.Path = "/"
 		}
-		if !campus.MatchString(strings.TrimPrefix(c.Domain, ".")) || !strings.HasPrefix(c.Path, "/") || c.httpCookie().Valid() != nil {
+		if !campus.MatchString(strings.TrimPrefix(c.Domain, ".")) || !strings.HasPrefix(c.Path, "/") || c.valid() != nil {
 			if importing {
 				return nil, errCookie
 			}
@@ -96,23 +108,43 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 	return result, nil
 }
 
-func (c cookie) httpCookie() *http.Cookie {
-	return &http.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, Secure: true}
+func (c cookie) valid() error {
+	return (&http.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, Secure: true}).Valid()
+}
+
+func (c cookie) forJar() *http.Cookie {
+	domain := ""
+	if strings.HasPrefix(c.Domain, ".") {
+		domain = c.Domain
+	}
+	return &http.Cookie{Name: c.Name, Value: c.Value, Domain: domain, Path: c.Path, Secure: true}
 }
 
 type jar struct {
-	*cookiejar.Jar
+	mu      sync.Mutex
+	inner   *cookiejar.Jar
 	entries []cookie
+	dirty   bool
 }
 
 func newJar(cs []cookie) *jar {
 	j, _ := cookiejar.New(nil)
-	a := &jar{Jar: j}
+	a := &jar{inner: j}
 	for _, c := range cs {
 		u := &url.URL{Scheme: "https", Host: strings.TrimPrefix(c.Domain, "."), Path: c.Path}
-		a.SetCookies(u, []*http.Cookie{c.httpCookie()})
+		a.SetCookies(u, []*http.Cookie{c.forJar()})
 	}
+	a.markClean()
 	return a
+}
+
+func (j *jar) Cookies(u *url.URL) []*http.Cookie {
+	if !trusted(u) {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.inner.Cookies(u)
 }
 
 func (j *jar) SetCookies(u *url.URL, cs []*http.Cookie) {
@@ -120,35 +152,63 @@ func (j *jar) SetCookies(u *url.URL, cs []*http.Cookie) {
 		return
 	}
 	host := strings.ToLower(u.Hostname())
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	for _, c := range cs {
-		domain := strings.ToLower(c.Domain)
-		if domain == "" {
-			domain = host
+		cc := *c
+		hostOnly := cc.Domain == ""
+		var d, storedDomain string
+		if hostOnly {
+			d = host
+			storedDomain = host
+			cc.Domain = ""
+		} else {
+			d = strings.TrimPrefix(strings.ToLower(cc.Domain), ".")
+			storedDomain = "." + d
+			cc.Domain = storedDomain
 		}
-		d := strings.TrimPrefix(domain, ".")
 		if !campus.MatchString(d) || (host != d && !strings.HasSuffix(host, "."+d)) {
 			continue
 		}
-		path := c.Path
+		path := cc.Path
 		if !strings.HasPrefix(path, "/") {
 			path = "/"
 			if i := strings.LastIndex(u.Path, "/"); i > 0 {
 				path = u.Path[:i]
 			}
+			cc.Path = path
 		}
-		c.Secure = true
-		j.Jar.SetCookies(u, []*http.Cookie{c})
-		j.entries = slices.DeleteFunc(j.entries, func(v cookie) bool {
-			return v.Name == c.Name && strings.TrimPrefix(v.Domain, ".") == d && v.Path == path
-		})
-		if c.MaxAge < 0 || c.MaxAge == 0 && !c.Expires.IsZero() && !c.Expires.After(time.Now()) {
+		cc.Secure = true
+		if cc.Valid() != nil {
 			continue
 		}
-		j.entries = append(j.entries, cookie{c.Name, c.Value, domain, path, true})
+		j.inner.SetCookies(u, []*http.Cookie{&cc})
+		idx := slices.IndexFunc(j.entries, func(v cookie) bool {
+			return v.Name == cc.Name && v.Domain == storedDomain && v.Path == path
+		})
+		if cc.MaxAge < 0 || cc.MaxAge == 0 && !cc.Expires.IsZero() && !cc.Expires.After(time.Now()) {
+			if idx >= 0 {
+				j.entries = slices.Delete(j.entries, idx, idx+1)
+				j.dirty = true
+			}
+			continue
+		}
+		next := cookie{cc.Name, cc.Value, storedDomain, path, true}
+		if idx >= 0 {
+			if j.entries[idx] != next {
+				j.entries[idx] = next
+				j.dirty = true
+			}
+		} else {
+			j.entries = append(j.entries, next)
+			j.dirty = true
+		}
 	}
 }
 
 func (j *jar) value(name string) string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	for i := len(j.entries) - 1; i >= 0; i-- {
 		if j.entries[i].Name == name {
 			return j.entries[i].Value
@@ -157,11 +217,30 @@ func (j *jar) value(name string) string {
 	return ""
 }
 
-func manageCookie(importing, clear bool) error {
+func (j *jar) snapshot() []cookie {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return slices.Clone(j.entries)
+}
+
+func (j *jar) changed() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.dirty
+}
+
+func (j *jar) markClean() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.dirty = false
+}
+
+func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
+	path := a.path(cookieFile)
 	if !importing && !clear {
-		raw, err := os.ReadFile(cookieFile)
+		raw, err := os.ReadFile(path)
 		if os.IsNotExist(err) {
-			fmt.Println("尚未创建 Cookie 文件")
+			fmt.Fprintln(a.stdout, "尚未创建 Cookie 文件")
 			return nil
 		}
 		if err != nil {
@@ -171,26 +250,33 @@ func manageCookie(importing, clear bool) error {
 		if err != nil {
 			return err
 		}
-		info, err := os.Stat(cookieFile)
+		info, err := os.Stat(path)
 		if err != nil {
 			return err
 		}
-		var names []string
+		names := make([]string, 0, len(cs))
 		for _, c := range cs {
 			names = append(names, c.Name)
 		}
-		fmt.Printf("最后更新: %s\n包含项 (%d): %s\n关键凭据: _WEU=%t, GS_SESSIONID=%t\n", info.ModTime().Format(time.DateTime), len(cs), strings.Join(names, ", "), slices.Contains(names, "_WEU"), slices.Contains(names, "GS_SESSIONID"))
+		slices.Sort(names)
+		fmt.Fprintf(a.stdout, "最后更新: %s\n包含项 (%d): %s\n关键凭据: _WEU=%t, GS_SESSIONID=%t\n",
+			info.ModTime().Format(time.DateTime), len(cs), strings.Join(names, ", "),
+			slices.Contains(names, "_WEU"), slices.Contains(names, "GS_SESSIONID"))
 		return nil
 	}
 	var cs []cookie
 	if importing {
 		var raw []byte
 		var err error
-		if term.IsTerminal(0) {
-			fmt.Println("粘贴 Cookie 后回车（隐藏输入）")
-			raw, err = term.ReadPassword(0)
+		if a.stdinIsTTY {
+			fmt.Fprintln(a.stdout, "粘贴 Cookie 后回车（隐藏输入）")
+			raw, err = term.ReadPassword(int(os.Stdin.Fd()))
+			fmt.Fprintln(a.stdout)
 		} else {
-			raw, err = io.ReadAll(os.Stdin)
+			raw, err = io.ReadAll(io.LimitReader(a.stdin, maxCookieInputBytes+1))
+			if err == nil && len(raw) > maxCookieInputBytes {
+				return errors.New("Cookie 输入过大")
+			}
 		}
 		if err != nil {
 			return err
@@ -200,25 +286,26 @@ func manageCookie(importing, clear bool) error {
 			return err
 		}
 	}
-	f, err := lock(15 * time.Second)
+	f, err := a.lock(ctx, 15*time.Second)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	if clear {
-		if err := os.Remove(cookieFile); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		fmt.Println("已清理 Cookie")
+		fmt.Fprintln(a.stdout, "已清理 Cookie")
 		return nil
 	}
-	s := newSession(cs)
+	s := a.newSession(cs)
 	defer s.CloseIdleConnections()
-	if _, err = s.query(listURL, url.Values{"pageSize": {"1"}, "pageNumber": {"1"}}); err != nil {
+	if _, err = s.query(ctx, listURL, url.Values{"pageSize": {"1"}, "pageNumber": {"1"}}); err != nil {
 		return fmt.Errorf("Cookie 校验失败，未覆盖本地文件: %w", err)
 	}
-	if err = saveJSON(cookieFile, cs); err == nil {
-		fmt.Printf("已验证并保存 %d 个 Cookie\n", len(cs))
+	saved := s.jar().snapshot()
+	if err = saveJSON(path, saved); err == nil {
+		fmt.Fprintf(a.stdout, "已验证并保存 %d 个 Cookie\n", len(saved))
 	}
 	return err
 }

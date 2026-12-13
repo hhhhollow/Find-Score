@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 )
 
 func TestIssuerGuard(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{"ftp://host", "http://host:8080", "https://user@host", "https:///nohost"} {
 		u, _ := url.Parse(raw)
 		if safeIssuer(u) {
@@ -34,13 +37,17 @@ func TestIssuerGuard(t *testing.T) {
 			t.Error(ip)
 		}
 	}
-	if fetchIssuer("http://127.0.0.1") != nil {
+	if fetchIssuer(context.Background(), "http://127.0.0.1") != nil {
 		t.Fatal("loopback")
+	}
+	if tr := schoolTransport(""); tr.Proxy == nil {
+		t.Fatal("schoolTransport should preserve DefaultTransport Proxy")
 	}
 }
 
 func TestVerifyChain(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	caPath := filepath.Join(t.TempDir(), caFile)
 	var parent *x509.Certificate
 	var signer ed25519.PrivateKey
 	issue := func(name string, ca bool) *x509.Certificate {
@@ -94,9 +101,13 @@ func TestVerifyChain(t *testing.T) {
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(root)
-	state := tls.ConnectionState{ServerName: "wrong.test", PeerCertificates: []*x509.Certificate{leaf}}
+	// Fast path with full peer intermediates needs no AIA fetch and writes no cache file.
+	fullState := tls.ConnectionState{ServerName: jwHost, PeerCertificates: []*x509.Certificate{leaf, lower, upper}}
 	calls := 0
-	fetch := func(raw string) []*x509.Certificate {
+	fetch := func(ctx context.Context, raw string) []*x509.Certificate {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("expected shared AIA deadline on context")
+		}
 		calls++
 		if raw == "http://issuer.test/lower" {
 			return []*x509.Certificate{root, lower}
@@ -106,28 +117,36 @@ func TestVerifyChain(t *testing.T) {
 		}
 		return nil
 	}
-	if verifyChain(state, pool, fetch) == nil || calls != 0 {
+	if err := verifyChain(fullState, pool, caPath, fetch); err != nil || calls != 0 {
+		t.Fatal("fast path failed", err, calls)
+	}
+	if _, err := os.Stat(caPath); !os.IsNotExist(err) {
+		t.Fatal("fast path wrote cache")
+	}
+
+	state := tls.ConnectionState{ServerName: "wrong.test", PeerCertificates: []*x509.Certificate{leaf}}
+	if verifyChain(state, pool, caPath, fetch) == nil || calls != 0 {
 		t.Fatal("hostname bypass")
 	}
 	state.ServerName = jwHost
-	if verifyChain(state, x509.NewCertPool(), fetch) == nil {
+	if verifyChain(state, x509.NewCertPool(), caPath, fetch) == nil {
 		t.Fatal("untrusted root")
 	}
-	if _, err := os.Stat(caFile); !os.IsNotExist(err) {
+	if _, err := os.Stat(caPath); !os.IsNotExist(err) {
 		t.Fatal("cached unverified CA")
 	}
 	calls = 0
-	if err := verifyChain(state, pool, fetch); err != nil || calls != 2 {
+	if err := verifyChain(state, pool, caPath, fetch); err != nil || calls != 2 {
 		t.Fatal("multihop", err, calls)
 	}
-	raw, err := os.ReadFile(caFile)
+	raw, err := os.ReadFile(caPath)
 	if err != nil || len(certificates(raw)) != 2 {
 		t.Fatal("cache", err)
 	}
-	if err := verifyChain(state, pool, fetch); err != nil || calls != 2 {
+	if err := verifyChain(state, pool, caPath, fetch); err != nil || calls != 2 {
 		t.Fatal("cached chain", err)
 	}
-	if verifyChain(state, x509.NewCertPool(), fetch) == nil {
+	if verifyChain(state, x509.NewCertPool(), caPath, fetch) == nil {
 		t.Fatal("cache became trusted root")
 	}
 }

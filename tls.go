@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -12,10 +13,30 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
 	"github.com/emmansun/gmsm/pkcs7"
+)
+
+var (
+	nonPublicPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+		netip.MustParsePrefix("2001::/23"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("3fff::/20"),
+	}
+	globalIPv6Prefix = netip.MustParsePrefix("2000::/3")
 )
 
 func certificates(data []byte) []*x509.Certificate {
@@ -51,44 +72,59 @@ func publicIP(ip netip.Addr) bool {
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" {
 		return false
 	}
-	for _, block := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"} {
-		if netip.MustParsePrefix(block).Contains(ip) {
+	for _, prefix := range nonPublicPrefixes {
+		if prefix.Contains(ip) {
 			return false
 		}
 	}
-	return ip.Is4() || netip.MustParsePrefix("2000::/3").Contains(ip)
+	return ip.Is4() || globalIPv6Prefix.Contains(ip)
 }
 
 func safeIssuer(u *url.URL) bool {
 	return u != nil && u.User == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https") && (u.Port() == "" || u.Port() == "80" || u.Port() == "443")
 }
 
-func fetchIssuer(raw string) []*x509.Certificate {
+func fetchIssuer(ctx context.Context, raw string) []*x509.Certificate {
 	u, err := url.Parse(raw)
 	if err != nil || !safeIssuer(u) {
 		return nil
 	}
 	// Check the resolved address of each socket before connecting, including redirects.
-	dialer := net.Dialer{Control: func(_, addr string, _ syscall.RawConn) error {
-		peer, err := netip.ParseAddrPort(addr)
-		if err != nil || !publicIP(peer.Addr()) {
-			return errors.New("拒绝非公网证书地址")
-		}
-		return nil
-	}}
-	client := http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DialContext: dialer.DialContext, DisableKeepAlives: true},
+	// Deliberately disable proxy so HTTP_PROXY cannot bypass the public IP check.
+	dialer := net.Dialer{
+		Timeout: 5 * time.Second,
+		Control: func(_, addr string, _ syscall.RawConn) error {
+			peer, err := netip.ParseAddrPort(addr)
+			if err != nil || !publicIP(peer.Addr()) {
+				return errors.New("拒绝非公网证书地址")
+			}
+			return nil
+		},
+	}
+	client := http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext:         dialer.DialContext,
+			DisableKeepAlives:   true,
+			TLSHandshakeTimeout: 5 * time.Second,
+		},
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) > 2 || !safeIssuer(r.URL) {
 				return http.ErrUseLastResponse
 			}
 			return nil
-		}}
-	res, err := client.Get(raw)
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return nil
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 {
+	if res.StatusCode != http.StatusOK {
 		return nil
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, 65537))
@@ -98,7 +134,7 @@ func fetchIssuer(raw string) []*x509.Certificate {
 	return certificates(data)
 }
 
-func verifyChain(state tls.ConnectionState, roots *x509.CertPool, fetch func(string) []*x509.Certificate) error {
+func verifyChain(state tls.ConnectionState, roots *x509.CertPool, caPath string, fetch func(context.Context, string) []*x509.Certificate) error {
 	if state.ServerName == "" || len(state.PeerCertificates) == 0 {
 		return errors.New("缺少 TLS 主机名或证书")
 	}
@@ -112,46 +148,51 @@ func verifyChain(state tls.ConnectionState, roots *x509.CertPool, fetch func(str
 	for _, c := range frontier[1:] {
 		pool.AddCert(c)
 	}
-	data, _ := os.ReadFile(caFile)
-	cached := certificates(data)
-	for _, c := range cached {
-		if intermediate(c) {
-			pool.AddCert(c)
-		}
+	// Fast path: verify without disk I/O when peer + system roots already form a complete chain.
+	_, err := leaf.Verify(opts)
+	if err == nil {
+		return nil
 	}
-	seen := map[string]bool{}
-	count := 0
-	for depth := 0; ; depth++ {
-		chains, err := leaf.Verify(opts)
-		if err == nil {
-			if depth > 0 {
-				var buf bytes.Buffer
-				saved := map[string]bool{}
-				for _, c := range append(chains[0][1:], cached...) {
-					key := string(c.Raw)
-					if intermediate(c) && !saved[key] && len(saved) < 16 {
-						saved[key] = true
-						pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
-					}
-				}
-				if buf.Len() > 0 {
-					_ = atomicWrite(caFile, buf.Bytes())
+	var unknown x509.UnknownAuthorityError
+	if !errors.As(err, &unknown) {
+		return err
+	}
+	var cached []*x509.Certificate
+	if caPath != "" {
+		if data, readErr := os.ReadFile(caPath); readErr == nil {
+			cached = certificates(data)
+			added := false
+			for _, c := range cached {
+				if intermediate(c) {
+					pool.AddCert(c)
+					added = true
 				}
 			}
-			return nil
+			if added {
+				_, err = leaf.Verify(opts)
+				if err == nil {
+					return nil
+				}
+				if !errors.As(err, &unknown) {
+					return err
+				}
+			}
 		}
-		var unknown x509.UnknownAuthorityError
-		if !errors.As(err, &unknown) || depth >= 4 {
-			return err
-		}
+	}
+	// Bound total AIA fetch time below TLSHandshakeTimeout so background fetches do not linger.
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	seen := map[string]bool{}
+	count := 0
+	for depth := 0; depth < 4 && ctx.Err() == nil; depth++ {
 		var next []*x509.Certificate
 		for _, c := range frontier {
 			for _, raw := range c.IssuingCertificateURL {
-				if seen[raw] || len(seen) >= 8 || count >= 8 {
+				if ctx.Err() != nil || seen[raw] || len(seen) >= 8 || count >= 8 {
 					continue
 				}
 				seen[raw] = true
-				for _, issuer := range fetch(raw) {
+				for _, issuer := range fetch(ctx, raw) {
 					if count < 8 && intermediate(issuer) {
 						pool.AddCert(issuer)
 						next = append(next, issuer)
@@ -163,13 +204,42 @@ func verifyChain(state tls.ConnectionState, roots *x509.CertPool, fetch func(str
 		if len(next) == 0 {
 			return err
 		}
+		chains, verifyErr := leaf.Verify(opts)
+		if verifyErr == nil {
+			if caPath != "" {
+				var buf bytes.Buffer
+				saved := map[string]bool{}
+				for _, c := range slices.Concat(chains[0][1:], cached) {
+					key := string(c.Raw)
+					if intermediate(c) && !saved[key] && len(saved) < 16 {
+						saved[key] = true
+						pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+					}
+				}
+				if buf.Len() > 0 {
+					_ = atomicWrite(caPath, buf.Bytes())
+				}
+			}
+			return nil
+		}
+		err = verifyErr
+		if !errors.As(err, &unknown) {
+			return err
+		}
 		frontier = next
 	}
+	return err
 }
 
-func schoolTransport() *http.Transport {
+func schoolTransport(caPath string) *http.Transport {
 	// VerifyConnection performs full hostname and system-root verification with extra intermediates.
-	return &http.Transport{TLSHandshakeTimeout: 15 * time.Second, TLSClientConfig: &tls.Config{
-		InsecureSkipVerify: true, VerifyConnection: func(s tls.ConnectionState) error { return verifyChain(s, nil, fetchIssuer) },
-	}}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSHandshakeTimeout = 15 * time.Second
+	t.TLSClientConfig = &tls.Config{
+		InsecureSkipVerify: true,
+		VerifyConnection: func(s tls.ConnectionState) error {
+			return verifyChain(s, nil, caPath, fetchIssuer)
+		},
+	}
+	return t
 }

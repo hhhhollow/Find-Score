@@ -1,17 +1,21 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/emmansun/gmsm/sm2"
@@ -25,6 +29,7 @@ func response(r *http.Request, code int, body string) *http.Response {
 }
 
 func TestSM2(t *testing.T) {
+	t.Parallel()
 	key, err := sm2.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -64,10 +69,13 @@ func TestSM2(t *testing.T) {
 }
 
 func TestSessionBoundaries(t *testing.T) {
-	s := newSession(nil)
+	t.Parallel()
+	a, _, _ := newTestApp(t)
+	s := a.newSession(nil)
 	s.Transport = transport(func(r *http.Request) (*http.Response, error) { t.Fatal("unexpected network"); return nil, nil })
+	ctx := context.Background()
 	for _, target := range []string{"http://sso.bistu.edu.cn", "https://evil.test", "https://bistu.edu.cn.evil.test", "https://badbistu.edu.cn", "https://u@jwxt.bistu.edu.cn", "https://x.bistu.edu.cn:80", "https://x..bistu.edu.cn", "https://x.bistu.edu.cn:bad"} {
-		if err := s.consume(target + "?ticket=SECRET"); err == nil || strings.Contains(err.Error(), "SECRET") {
+		if err := s.consume(ctx, target+"?ticket=SECRET"); err == nil || strings.Contains(err.Error(), "SECRET") {
 			t.Fatal("unsafe target", target)
 		}
 	}
@@ -85,17 +93,17 @@ func TestSessionBoundaries(t *testing.T) {
 			t.Fatal(domain)
 		}
 	}
-	for _, raw := range []string{"a=b=c; z=1", `{"a":"b=c","z":"1"}`, `[{"name":"a","value":"b=c","secure":false},{"name":"z","value":"1"}]`} {
+	for _, raw := range []string{"a=b=c; z=1", "Cookie: a=b=c; z=1", "cookie: a=b=c; z=1", `{"a":"b=c","z":"1"}`, `[{"name":"a","value":"b=c","secure":false},{"name":"z","value":"1"}]`} {
 		cs, err := parseCookies(raw, true)
 		if err != nil || len(cs) != 2 {
-			t.Fatal(err)
+			t.Fatal(raw, err)
 		}
 		j := newJar(cs)
-		if j.value("a") != "b=c" || !j.entries[0].Secure {
+		if j.value("a") != "b=c" || !j.snapshot()[0].Secure || j.changed() {
 			t.Fatal("bad cookie")
 		}
-		for _, raw := range []string{"http://" + jwHost, "https://evil.test"} {
-			u, _ := url.Parse(raw)
+		for _, target := range []string{"http://" + jwHost, "https://evil.test"} {
+			u, _ := url.Parse(target)
 			if len(j.Cookies(u)) != 0 {
 				t.Fatal("cookie leak")
 			}
@@ -103,14 +111,109 @@ func TestSessionBoundaries(t *testing.T) {
 	}
 }
 
+func TestJarHostOnlyUpdateAndConcurrency(t *testing.T) {
+	t.Parallel()
+	// Reloaded host-only cookie must be overwritten (not duplicated) when server sets a new host-only cookie.
+	j := newJar([]cookie{{Name: "_WEU", Value: "old", Domain: jwHost, Path: "/", Secure: true}})
+	u, _ := url.Parse(jw + "/jwapp/test")
+	// Re-setting identical value does not mark jar dirty.
+	j.SetCookies(u, []*http.Cookie{{Name: "_WEU", Value: "old", Path: "/"}})
+	if j.changed() {
+		t.Fatal("unchanged cookie marked jar dirty")
+	}
+	// Updating host-only cookie replaces the old one cleanly.
+	j.SetCookies(u, []*http.Cookie{{Name: "_WEU", Value: "new", Path: "/"}})
+	if !j.changed() {
+		t.Fatal("updated cookie did not mark jar dirty")
+	}
+	got := j.Cookies(u)
+	if len(got) != 1 || got[0].Name != "_WEU" || got[0].Value != "new" {
+		t.Fatalf("expected single overwritten host-only cookie, got %+v", got)
+	}
+	// Host-only cookie must not leak to subdomains.
+	sub, _ := url.Parse("https://sub." + jwHost + "/")
+	if len(j.Cookies(sub)) != 0 {
+		t.Fatalf("host-only cookie leaked to subdomain: %+v", j.Cookies(sub))
+	}
+	// Concurrent access must be race-free.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 20 {
+				j.SetCookies(u, []*http.Cookie{{Name: "k", Value: fmt.Sprint(id), Path: "/"}})
+				_ = j.Cookies(u)
+				_ = j.value("k")
+				_ = j.snapshot()
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestRetryDoesNotDuplicateCookiesAndSafeErrors(t *testing.T) {
+	t.Parallel()
+	a, _, _ := newTestApp(t)
+	s := a.newSession([]cookie{{Name: "_WEU", Value: "tok", Domain: jwHost, Path: "/", Secure: true}})
+	attempts := 0
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		attempts++
+		var weu []string
+		for _, c := range r.Cookies() {
+			if c.Name == "_WEU" {
+				weu = append(weu, c.Value)
+			}
+		}
+		if len(weu) != 1 || weu[0] != "tok" {
+			t.Fatalf("attempt %d duplicated/missing cookie header: %v (raw=%v)", attempts, weu, r.Header.Values("Cookie"))
+		}
+		if attempts == 1 {
+			return response(r, 503, ""), nil
+		}
+		return response(r, 200, "ok"), nil
+	})
+	resp, data, err := s.request(context.Background(), listURL, []byte("a=1"), false)
+	if err != nil || resp.StatusCode != 200 || string(data) != "ok" || attempts != 2 {
+		t.Fatalf("retry failed: err=%v attempts=%d", err, attempts)
+	}
+
+	// Permanent TLS error must not retry and must return safe diagnostic message without ticket.
+	tlsAttempts := 0
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		tlsAttempts++
+		return nil, &url.Error{Op: "Get", URL: r.URL.String(), Err: x509.UnknownAuthorityError{}}
+	})
+	_, _, err = s.request(context.Background(), jw+"/cas?ticket=SECRET", nil, false)
+	if err == nil || tlsAttempts != 1 || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), "TLS 证书校验失败") {
+		t.Fatalf("bad TLS error handling: err=%v attempts=%d", err, tlsAttempts)
+	}
+
+	// DNS error produces safe readable message.
+	if got := safeNetErr(&url.Error{Op: "Get", URL: "https://jwxt.bistu.edu.cn/?ticket=SECRET", Err: &net.DNSError{IsNotFound: true}}); strings.Contains(got, "SECRET") || !strings.Contains(got, "DNS") {
+		t.Fatalf("bad DNS error summary: %q", got)
+	}
+
+	// 304 Not Modified must not be followed as a redirect.
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(r, http.StatusNotModified, ""), nil
+	})
+	resp, _, err = s.request(context.Background(), jw+"/test", nil, true)
+	if err != nil || resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("304 mishandled: resp=%v err=%v", resp, err)
+	}
+}
+
 func TestLogin(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"password", "renew", "fallback", "captcha", "mfa", "rejected", "foreign", "wronghost", "noinfo", "noflow", "badkey", "badcontext", "no-retry", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Chdir(t.TempDir())
+			t.Parallel()
+			a, _, _ := newTestApp(t)
 			var c config
 			c.JWXT.Username = "test"
 			c.JWXT.Password = "fake"
-			s := newSession(nil)
+			s := a.newSession(nil)
 			if mode == "renew" || mode == "fallback" {
 				s.Jar = newJar([]cookie{{"TGC", "a", ".sso.bistu.edu.cn", "/", true}, {"TGC", "b", "sso.bistu.edu.cn", "/", true}})
 			}
@@ -189,7 +292,7 @@ func TestLogin(t *testing.T) {
 				t.Fatalf("unknown request %s", r.URL.Path)
 				return nil, nil
 			})
-			err := s.login(c)
+			err := s.login(context.Background(), c)
 			if submissions > 1 || mode == "renew" && submissions > 0 {
 				t.Fatal("unsafe submission count")
 			}
@@ -203,14 +306,14 @@ func TestLogin(t *testing.T) {
 					t.Fatal(err)
 				}
 				var cs []cookie
-				if err = readJSON(cookieFile, &cs); err != nil || newJar(cs).value("_WEU") != "token" {
+				if err = readJSON(a.path(cookieFile), &cs); err != nil || newJar(cs).value("_WEU") != "token" {
 					t.Fatal("did not persist session")
 				}
 			} else {
 				if err == nil || strings.Contains(err.Error(), "SECRET") {
 					t.Fatal("failure not handled safely")
 				}
-				if _, err = os.Stat(cookieFile); !os.IsNotExist(err) {
+				if _, err = os.Stat(a.path(cookieFile)); !os.IsNotExist(err) {
 					t.Fatal("saved failed session")
 				}
 			}
@@ -219,13 +322,16 @@ func TestLogin(t *testing.T) {
 }
 
 func TestPages(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"empty", "invalid", "missing", "nonobject", "null", "expired", "html", "error", "retry", "pages", "repeat", "details"} {
 		t.Run(mode, func(t *testing.T) {
-			s := newSession(nil)
+			t.Parallel()
+			a, _, _ := newTestApp(t)
+			s := a.newSession(nil)
 			count := 0
 			s.Transport = transport(func(r *http.Request) (*http.Response, error) {
 				count++
-				if r.Method != "POST" {
+				if r.Method != http.MethodPost {
 					t.Fatal("not POST")
 				}
 				code, body := 200, `{"code":"0","datas":{"cxwdcj":{"rows":[]}}}`
@@ -265,15 +371,16 @@ func TestPages(t *testing.T) {
 				}
 				return response(r, code, body), nil
 			})
+			ctx := context.Background()
 			if mode == "details" {
 				g := grade{ID: "id", Items: true}
-				s.details(&g)
+				s.details(ctx, &g)
 				if g.Usual != "88" || g.Final != "90" {
 					t.Fatal(g)
 				}
 				return
 			}
-			gs, err := s.pages()
+			gs, err := s.pages(ctx)
 			switch mode {
 			case "empty":
 				if err != nil || len(gs) != 0 {
@@ -305,13 +412,15 @@ func TestPages(t *testing.T) {
 }
 
 func TestFetchSession(t *testing.T) {
-	for _, mode := range []string{"reuse", "expired", "expired-again", "offline"} {
+	t.Parallel()
+	for _, mode := range []string{"reuse", "refresh", "expired", "expired-again", "offline"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			if err := saveJSON(cookieFile, []cookie{{"TGC", "t", "sso.bistu.edu.cn", "/", true}, {"_WEU", "old", jwHost, "/", true}}); err != nil {
+			t.Parallel()
+			a, _, _ := newTestApp(t)
+			if err := saveJSON(a.path(cookieFile), []cookie{{"TGC", "t", "sso.bistu.edu.cn", "/", true}, {"_WEU", "old", jwHost, "/", true}}); err != nil {
 				t.Fatal(err)
 			}
-			s := newSession(nil)
+			s := a.newSession(nil)
 			queries, logins := 0, 0
 			s.Transport = transport(func(r *http.Request) (*http.Response, error) {
 				switch r.URL.Path {
@@ -338,17 +447,29 @@ func TestFetchSession(t *testing.T) {
 					if mode == "expired-again" || mode == "expired" && queries == 1 {
 						return response(r, 302, ""), nil
 					}
-					return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"WID":"a","XSZCJ":"90"}]}}}`), nil
+					resp := response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"WID":"a","XSZCJ":"90"}]}}}`)
+					if mode == "refresh" {
+						resp.Header.Set("Set-Cookie", "_WEU=rotated; Path=/")
+					}
+					return resp, nil
 				default:
 					t.Fatal("unexpected request")
 					return nil, nil
 				}
 			})
-			gs, err := s.fetch(config{})
+			gs, err := s.fetch(context.Background(), config{})
 			switch mode {
 			case "reuse":
 				if err != nil || logins != 0 || len(gs) != 1 {
 					t.Fatal(err)
+				}
+			case "refresh":
+				if err != nil || logins != 0 || len(gs) != 1 {
+					t.Fatal(err)
+				}
+				var saved []cookie
+				if err := readJSON(a.path(cookieFile), &saved); err != nil || newJar(saved).value("_WEU") != "rotated" {
+					t.Fatalf("refreshed cookie not persisted: %+v (%v)", saved, err)
 				}
 			case "offline":
 				if err == nil || logins != 0 {

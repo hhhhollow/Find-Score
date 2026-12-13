@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,14 +16,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
 	sso       = "https://sso.bistu.edu.cn"
 	jwHost    = "jwxt.bistu.edu.cn"
 	jw        = "https://" + jwHost
-	app       = jw + "/jwapp/sys/cjzhcxapp"
-	listURL   = app + "/modules/wdcj/cxwdcj.do"
+	appURL    = jw + "/jwapp/sys/cjzhcxapp"
+	listURL   = appURL + "/modules/wdcj/cxwdcj.do"
 	loginURL  = sso + "/login?service=https%3A%2F%2Fjwxt.bistu.edu.cn%2Fjwapp%2Fsys%2Fyjsrzfwapp%2FbistuLogin%2FcasLogin.do"
 	submitURL = sso + "/username-password/login"
 )
@@ -32,39 +37,118 @@ var (
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-type session struct{ *http.Client }
-
-func newSession(cookies []cookie) *session {
-	return &session{&http.Client{Jar: newJar(cookies), Timeout: 20 * time.Second, Transport: schoolTransport(), CheckRedirect: noRedirect}}
+func isRedirect(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
 }
+
+func isPermanentTLSErr(err error) bool {
+	var unknown x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var hostErr x509.HostnameError
+	var sysErr x509.SystemRootsError
+	return errors.As(err, &unknown) || errors.As(err, &invalid) || errors.As(err, &hostErr) || errors.As(err, &sysErr)
+}
+
+func safeNetErr(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "请求超时"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		if dnsErr.Timeout() {
+			return "DNS 解析超时"
+		}
+		if dnsErr.IsNotFound {
+			return "DNS 解析失败（域名不存在）"
+		}
+		return "DNS 解析失败"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "请求超时"
+	}
+	if isPermanentTLSErr(err) {
+		return "TLS 证书校验失败"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "连接被对端关闭"
+	}
+	var errno unix.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	return fmt.Sprintf("%T", err)
+}
+
+type session struct {
+	*http.Client
+	app *app
+}
+
+func (a *app) newSession(cookies []cookie) *session {
+	if a != nil && a.schoolClient != nil {
+		return a.schoolClient(cookies)
+	}
+	caPath := ""
+	if a != nil {
+		caPath = a.path(caFile)
+	}
+	return &session{
+		Client: &http.Client{
+			Jar:           newJar(cookies),
+			Timeout:       20 * time.Second,
+			Transport:     schoolTransport(caPath),
+			CheckRedirect: noRedirect,
+		},
+		app: a,
+	}
+}
+
 func (s *session) jar() *jar { return s.Jar.(*jar) }
 
-func (s *session) request(raw string, body []byte, follow bool) (*http.Response, []byte, error) {
-	method, attempts, kind := "GET", 3, ""
+func (s *session) request(ctx context.Context, raw string, body []byte, follow bool) (*http.Response, []byte, error) {
+	method, attempts, kind := http.MethodGet, 3, ""
 	if body != nil {
-		method, attempts, kind = "POST", 2, "application/x-www-form-urlencoded"
+		method, attempts, kind = http.MethodPost, 2, "application/x-www-form-urlencoded"
 		if raw == submitURL {
 			attempts, kind = 1, "application/json"
 		}
 	}
 	for redirects := 0; redirects <= 10; redirects++ {
-		req, err := http.NewRequest(method, raw, bytes.NewReader(body))
-		if err != nil || !trusted(req.URL) {
+		u, err := url.Parse(raw)
+		if err != nil || !trusted(u) {
 			return nil, nil, errors.New("已拒绝非 BISTU HTTPS 地址")
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-		req.Header.Set("Referer", jw+"/jwapp/sys/homeapp/home/index.html?contextPath=/jwapp")
-		if kind != "" {
-			req.Header.Set("Content-Type", kind)
 		}
 		var resp *http.Response
 		var data []byte
 		for n := 0; n < attempts; n++ {
 			if n > 0 {
-				time.Sleep(time.Second)
-				if req.GetBody != nil {
-					req.Body, _ = req.GetBody()
+				if sleepErr := sleepCtx(ctx, time.Second); sleepErr != nil {
+					return nil, nil, sleepErr
 				}
+			}
+			var bodyReader io.Reader
+			if body != nil {
+				bodyReader = bytes.NewReader(body)
+			}
+			// Build a fresh request per attempt so http.Client.Do does not duplicate Cookie headers on retries.
+			req, reqErr := http.NewRequestWithContext(ctx, method, raw, bodyReader)
+			if reqErr != nil || !trusted(req.URL) {
+				return nil, nil, errors.New("已拒绝非 BISTU HTTPS 地址")
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+			req.Header.Set("Referer", jw+"/jwapp/sys/homeapp/home/index.html?contextPath=/jwapp")
+			if kind != "" {
+				req.Header.Set("Content-Type", kind)
 			}
 			resp, err = s.Do(req)
 			if err == nil {
@@ -76,20 +160,23 @@ func (s *session) request(raw string, body []byte, follow bool) (*http.Response,
 				if err == nil && (resp.StatusCode < 502 || resp.StatusCode > 504) {
 					break
 				}
+			} else if errors.Is(err, context.Canceled) || isPermanentTLSErr(err) {
+				break
 			}
 		}
 		if err != nil {
-			// URL errors may include the one-time CAS ticket.
-			var ue *url.Error
-			if errors.As(err, &ue) {
-				err = ue.Err
+			if errors.Is(err, context.Canceled) {
+				return nil, nil, err
 			}
-			return nil, nil, fmt.Errorf("访问 %s 失败 (%T)", req.URL.Hostname(), err)
+			return nil, nil, fmt.Errorf("访问 %s 失败: %s", u.Hostname(), safeNetErr(err))
 		}
-		if follow && resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			target, err := resp.Location()
-			if err != nil || !trusted(target) {
+		if follow && isRedirect(resp.StatusCode) {
+			target, locErr := resp.Location()
+			if locErr != nil || !trusted(target) {
 				return nil, nil, errors.New("SSO 重定向无效")
+			}
+			if method == http.MethodPost && resp.StatusCode != http.StatusTemporaryRedirect && resp.StatusCode != http.StatusPermanentRedirect {
+				method, body, kind, attempts = http.MethodGet, nil, "", 3
 			}
 			raw = target.String()
 			continue
@@ -126,6 +213,7 @@ func truth(v any) bool {
 	}
 	return true
 }
+
 func (r ssoReply) risk() bool {
 	if truth(r.Data.Captcha) || truth(r.Data.MFA) {
 		return true
@@ -138,20 +226,20 @@ func (r ssoReply) risk() bool {
 	return false
 }
 
-func (s *session) consume(target string) error {
+func (s *session) consume(ctx context.Context, target string) error {
 	base, _ := url.Parse(sso)
 	u, err := base.Parse(target)
 	if err != nil || target == "" || !trusted(u) {
 		return errors.New("无效的 SSO service 地址")
 	}
-	r, _, err := s.request(u.String(), nil, true)
+	r, _, err := s.request(ctx, u.String(), nil, true)
 	if err != nil {
 		return err
 	}
 	if r.StatusCode/100 != 2 || r.Request.URL.Hostname() != jwHost {
 		return errors.New("SSO 未跳转至教务系统")
 	}
-	r, _, err = s.request(app+"/*default/index.do?THEME=indigo&forceApp=cjzhcxapp", nil, false)
+	r, _, err = s.request(ctx, appURL+"/*default/index.do?THEME=indigo&forceApp=cjzhcxapp", nil, false)
 	if err != nil {
 		return err
 	}
@@ -161,29 +249,39 @@ func (s *session) consume(target string) error {
 	return nil
 }
 
-func (s *session) login(c config) error {
+func (s *session) saveCookies() error {
+	if err := saveJSON(s.app.path(cookieFile), s.jar().snapshot()); err != nil {
+		return err
+	}
+	s.jar().markClean()
+	return nil
+}
+
+func (s *session) login(ctx context.Context, c config) error {
 	if s.jar().value("TGC") != "" {
-		keep := slices.DeleteFunc(s.jar().entries, func(c cookie) bool {
+		keep := slices.DeleteFunc(s.jar().snapshot(), func(c cookie) bool {
 			return strings.TrimPrefix(c.Domain, ".") == jwHost
 		})
 		s.Jar = newJar(keep)
-		if r, _, err := s.request(loginURL, nil, false); err == nil && r.StatusCode/100 == 3 {
-			if loc, err := r.Location(); err == nil && trusted(loc) && loc.Hostname() == jwHost && loc.Query().Get("ticket") != "" && s.consume(loc.String()) == nil {
-				return saveJSON(cookieFile, s.jar().entries)
+		if r, _, err := s.request(ctx, loginURL, nil, false); err == nil && isRedirect(r.StatusCode) {
+			if loc, err := r.Location(); err == nil && trusted(loc) && loc.Hostname() == jwHost && loc.Query().Get("ticket") != "" && s.consume(ctx, loc.String()) == nil {
+				return s.saveCookies()
 			}
+		} else if errors.Is(err, context.Canceled) {
+			return err
 		}
 	}
 	s.Jar = newJar(nil)
-	r, _, err := s.request(loginURL, nil, false)
+	r, _, err := s.request(ctx, loginURL, nil, false)
 	if err != nil {
 		return err
 	}
-	if s.jar().value("COOKIE_INFO") == "" && r.StatusCode/100 == 3 {
+	if s.jar().value("COOKIE_INFO") == "" && isRedirect(r.StatusCode) {
 		loc, err := r.Location()
 		if err != nil {
 			return errors.New("SSO 登录跳转无效")
 		}
-		if _, _, err = s.request(loc.String(), nil, true); err != nil {
+		if _, _, err = s.request(ctx, loc.String(), nil, true); err != nil {
 			return err
 		}
 	}
@@ -198,7 +296,7 @@ func (s *session) login(c config) error {
 	if handshake.Data.FlowKey == "" {
 		return errors.New("SSO 未返回 flowKey")
 	}
-	r, data, err := s.request(sso+"/api/reset/rules", nil, true)
+	r, data, err := s.request(ctx, sso+"/api/reset/rules", nil, true)
 	if err != nil {
 		return err
 	}
@@ -210,7 +308,7 @@ func (s *session) login(c config) error {
 		return err
 	}
 	body, _ := json.Marshal(map[string]string{"username": c.JWXT.Username, "password": cipher, "flowKey": handshake.Data.FlowKey})
-	r, data, err = s.request(submitURL, body, false)
+	r, data, err = s.request(ctx, submitURL, body, false)
 	if err != nil {
 		return err
 	}
@@ -223,10 +321,10 @@ func (s *session) login(c config) error {
 		}
 		return fmt.Errorf("SSO 登录失败 (code=%d)", reply.Code)
 	}
-	if err = s.consume(reply.Data.Service); err != nil {
+	if err = s.consume(ctx, reply.Data.Service); err != nil {
 		return err
 	}
-	return saveJSON(cookieFile, s.jar().entries)
+	return s.saveCookies()
 }
 
 type row map[string]any
@@ -238,13 +336,13 @@ type apiReply struct {
 	}
 }
 
-func (s *session) query(raw string, form url.Values) (apiReply, error) {
+func (s *session) query(ctx context.Context, raw string, form url.Values) (apiReply, error) {
 	var p apiReply
-	r, data, err := s.request(raw, []byte(form.Encode()), false)
+	r, data, err := s.request(ctx, raw, []byte(form.Encode()), false)
 	if err != nil {
 		return p, err
 	}
-	if r.StatusCode/100 == 3 || r.StatusCode == 401 || r.StatusCode == 403 {
+	if r.StatusCode/100 == 3 || r.StatusCode == http.StatusUnauthorized || r.StatusCode == http.StatusForbidden {
 		return p, expired
 	}
 	if r.StatusCode/100 != 2 {
@@ -269,11 +367,11 @@ func text(v any) string {
 	return fmt.Sprint(v)
 }
 
-func (s *session) pages() ([]grade, error) {
+func (s *session) pages(ctx context.Context) ([]grade, error) {
 	var grades []grade
 	seen := map[string]bool{}
 	for page := 1; page <= 100; page++ {
-		p, err := s.query(listURL, url.Values{"pageSize": {"200"}, "pageNumber": {strconv.Itoa(page)}})
+		p, err := s.query(ctx, listURL, url.Values{"pageSize": {"200"}, "pageNumber": {strconv.Itoa(page)}})
 		if err != nil {
 			return nil, err
 		}
@@ -309,12 +407,17 @@ func (s *session) pages() ([]grade, error) {
 	return nil, errors.New("成绩列表超过 100 页")
 }
 
-func (s *session) details(g *grade) {
+func (s *session) details(ctx context.Context, g *grade) {
 	if !g.Items || g.ID == "" {
 		return
 	}
-	p, err := s.query(app+"/api/wdcj/details.do", url.Values{"WID": {g.ID}})
-	if err != nil || p.Datas.Details == nil {
+	p, err := s.query(ctx, appURL+"/api/wdcj/details.do", url.Values{"WID": {g.ID}})
+	if err != nil {
+		s.app.logf("获取课程「%s」明细失败: %v", g.Name, err)
+		return
+	}
+	if p.Datas.Details == nil {
+		s.app.logf("课程「%s」明细响应缺少 details 字段", g.Name)
 		return
 	}
 	for _, item := range p.Datas.Details.ItemScores {
@@ -327,23 +430,47 @@ func (s *session) details(g *grade) {
 	}
 }
 
-func (s *session) fetch(c config) ([]grade, error) {
-	raw, err := os.ReadFile(cookieFile)
+func (s *session) persistRefreshedCookies() {
+	if !s.jar().changed() {
+		return
+	}
+	if err := s.saveCookies(); err != nil {
+		s.app.logf("保存更新后的 Cookie 失败: %v", err)
+	}
+}
+
+func (s *session) fetch(ctx context.Context, c config) ([]grade, error) {
+	raw, err := os.ReadFile(s.app.path(cookieFile))
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	cs, _ := parseCookies(string(raw), false)
+	var cs []cookie
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if parsed, parseErr := parseCookies(string(raw), false); parseErr != nil {
+			s.app.logf("本地 Cookie 文件无效，将重新登录")
+		} else {
+			cs = parsed
+		}
+	}
 	s.Jar = newJar(cs)
 	if len(cs) > 0 {
-		gs, err := s.pages()
+		gs, err := s.pages(ctx)
+		if err == nil {
+			s.persistRefreshedCookies()
+			return gs, nil
+		}
 		if !errors.Is(err, expired) {
 			return gs, err
 		}
 	}
-	if err = s.login(c); err != nil {
+	if err = s.login(ctx, c); err != nil {
 		return nil, err
 	}
-	gs, err := s.pages()
+	gs, err := s.pages(ctx)
+	if err == nil {
+		s.persistRefreshedCookies()
+		return gs, nil
+	}
 	if errors.Is(err, expired) {
 		return nil, fmt.Errorf("重新登录后%w", expired)
 	}

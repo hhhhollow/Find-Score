@@ -1,136 +1,259 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestChanges(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	a, _, _ := newTestApp(t)
 	c := config{}
 	c.JWXT.Username = "2024012345"
-	s := newSession(nil)
+	s := a.newSession(nil)
 	ok := false
 	calls := 0
-	send := func(title, body string) bool { calls++; return ok }
+	send := func(_ context.Context, _ notification) error {
+		calls++
+		if !ok {
+			return errors.New("send failed")
+		}
+		return nil
+	}
+	ctx := context.Background()
 	gs := []grade{{Term: "2025-2026-2", Name: "课程", No: "CS", Score: "55", Credit: "2", ID: "a"}}
-	if _, err := s.compare(c, nil, false, send); err == nil || calls != 0 {
+	if _, err := s.compare(ctx, c, nil, false, send); err == nil || calls != 0 {
 		t.Fatal("empty response")
 	}
-	if _, err := s.compare(c, gs, false, send); err == nil {
+	if _, err := s.compare(ctx, c, gs, false, send); err == nil {
 		t.Fatal("failed initialize")
 	}
-	if _, err := os.Stat(cacheFile); !os.IsNotExist(err) {
+	if _, err := os.Stat(a.path(cacheFile)); !os.IsNotExist(err) {
 		t.Fatal("cache written")
 	}
 	ok = true
-	if _, err := s.compare(c, gs, false, send); err != nil {
+	if _, err := s.compare(ctx, c, gs, false, send); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(cacheFile)
+	info, err := os.Stat(a.path(cacheFile))
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal("permissions")
 	}
 	gs = append(gs, grade{Term: gs[0].Term, Name: "课程", No: "CS", ID: "b", Score: "75", Credit: "1"})
 	gs[0], gs[1] = gs[1], gs[0]
-	body, err := s.compare(c, gs, false, send)
+	body, err := s.compare(ctx, c, gs, false, send)
 	if err != nil || !strings.Contains(body, "新成绩 1 门") || !strings.Contains(body, "大二第二学期") || !strings.Contains(body, "总成绩：75") || strings.Contains(body, "55 →") {
 		t.Fatal(body, err)
 	}
 	var old map[string]string
-	if err := readJSON(cacheFile, &old); err != nil || !maps.Equal(old, map[string]string{"2025-2026-2|CS": "55", "2025-2026-2|CS|b": "75"}) {
+	if err := readJSON(a.path(cacheFile), &old); err != nil || !maps.Equal(old, map[string]string{"2025-2026-2|CS": "55", "2025-2026-2|CS|b": "75"}) {
 		t.Fatal(old, err)
 	}
 	gs[0], gs[1] = gs[1], gs[0]
 	calls = 0
-	if body, err = s.compare(c, gs, false, send); err != nil || calls != 0 || !strings.Contains(body, "总加权 61.67") {
+	if body, err = s.compare(ctx, c, gs, false, send); err != nil || calls != 0 || !strings.Contains(body, "总加权 61.67") {
 		t.Fatal(body, err)
 	}
 	ok = false
-	if body, err = s.compare(c, gs, true, send); err != nil || calls != 1 || !strings.Contains(body, "推送失败") {
+	if body, err = s.compare(ctx, c, gs, true, send); err != nil || calls != 1 || !strings.Contains(body, "推送失败") {
 		t.Fatal(body, err)
 	}
 	gs[1].Score = "80"
-	if _, err = s.compare(c, gs, false, send); err == nil {
+	if _, err = s.compare(ctx, c, gs, false, send); err == nil {
 		t.Fatal("lost notification")
 	}
 	var after map[string]string
-	if err = readJSON(cacheFile, &after); err != nil || !maps.Equal(old, after) {
+	if err = readJSON(a.path(cacheFile), &after); err != nil || !maps.Equal(old, after) {
 		t.Fatal("cache advanced on failure")
 	}
 	ok = true
-	if body, err = s.compare(c, gs, false, send); err != nil || !strings.Contains(body, "75 → 80") {
+	if body, err = s.compare(ctx, c, gs, false, send); err != nil || !strings.Contains(body, "75 → 80") {
 		t.Fatal(body, err)
 	}
 	if average([]grade{{Credit: "0", Score: "100"}, {Credit: "1", Score: "通过"}, {Credit: "NaN", Score: "1"}}) != "" {
 		t.Fatal("bad weights")
 	}
-	if err = os.Remove(cacheFile); err != nil {
+	if err = os.Remove(a.path(cacheFile)); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.Mkdir(cacheFile, 0700); err != nil {
+	if err = os.Mkdir(a.path(cacheFile), 0700); err != nil {
 		t.Fatal(err)
 	}
 	calls = 0
-	if _, err = s.compare(c, gs, false, send); err == nil || calls != 0 {
+	if _, err = s.compare(ctx, c, gs, false, send); err == nil || calls != 0 {
 		t.Fatal("read failure reset baseline")
 	}
 }
 
+func TestSplitGradeMessages(t *testing.T) {
+	t.Parallel()
+	var added []string
+	for i := 1; i <= 30; i++ {
+		added = append(added, fmt.Sprintf("高等数学与数据结构综合实验课程%d\n学期：大二第二学期\n平时成绩：95\n期末成绩：92\n总成绩：93\n学分：4.0", i))
+	}
+	msgs := splitGradeMessages(added, nil, "93.00", 600)
+	if len(msgs) < 5 {
+		t.Fatalf("expected multiple chunks, got %d", len(msgs))
+	}
+	combined := ""
+	for i, m := range msgs {
+		if len(m.Body) > 600 {
+			t.Fatalf("chunk %d exceeded limit: %d bytes", i, len(m.Body))
+		}
+		if !utf8.ValidString(m.Body) {
+			t.Fatalf("chunk %d invalid UTF-8", i)
+		}
+		wantTitle := fmt.Sprintf("🎓 成绩提醒 (%d/%d)", i+1, len(msgs))
+		if m.Title != wantTitle {
+			t.Fatalf("chunk %d title = %q, want %q", i, m.Title, wantTitle)
+		}
+		combined += "\n" + m.Body
+	}
+	for i := 1; i <= 30; i++ {
+		needle := fmt.Sprintf("课程%d\n", i)
+		if !strings.Contains(combined, needle) {
+			t.Fatalf("missing course %d", i)
+		}
+	}
+	if !strings.Contains(combined, "📊 总加权平均分：93.00") {
+		t.Fatal("missing average")
+	}
+	// Truncate UTF-8 never splits multi-byte runes.
+	trunc := truncateUTF8("你好世界测试", 10)
+	if len(trunc) > 10 || !utf8.ValidString(trunc) || !strings.HasSuffix(trunc, "...") {
+		t.Fatalf("bad truncateUTF8: %q (%d)", trunc, len(trunc))
+	}
+}
+
+func TestTermName(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		term, user, want string
+	}{
+		{"2024-2025-1", "2024012345", "大一第一学期"},
+		{"2025-2026-2", "2024012345", "大二第二学期"},
+		{"2025-2026-3", "2024012345", "大二小学期"},
+		{"2023-2024-1", "2024012345", "2023-2024-1"}, // pre-entry falls back to raw term
+		{"2025-2026-1", "S20240123", "2025-2026-1"},  // non-year prefix does not guess 2024
+		{"2025-2026-1", "123", "2025-2026-1"},
+		{"custom", "2024012345", "custom"},
+	}
+	for _, tc := range cases {
+		if got := termName(tc.term, tc.user); got != tc.want {
+			t.Errorf("termName(%q, %q) = %q, want %q", tc.term, tc.user, got, tc.want)
+		}
+	}
+}
+
 func TestAlerts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
 	c := config{Threshold: 2, Cooldown: 6}
 	var st status
 	now := time.Now()
-	var sent []string
-	send := func(title, body string) bool { sent = append(sent, title); return true }
+	var sent []notification
+	send := func(_ context.Context, msg notification) error {
+		sent = append(sent, msg)
+		return nil
+	}
 	fail := errors.New("failed")
-	st.update(c, fail, now, send)
+	st.update(ctx, c, fail, now, send, nil)
 	if len(sent) != 0 || st.Failures != 1 {
 		t.Fatal(st)
 	}
-	st.update(c, fail, now, send)
-	st.update(c, fail, now.Add(time.Hour), send)
-	if len(sent) != 1 || sent[0] != alertTitle || st.Failures != 3 {
-		t.Fatal(st)
+	st.update(ctx, c, fail, now, send, nil)
+	st.update(ctx, c, fail, now.Add(time.Hour), send, nil)
+	if len(sent) != 1 || sent[0].Title != alertTitle || !sent[0].Urgent || st.Failures != 3 || st.AlertKind != alertKindError {
+		t.Fatal(st, sent)
 	}
-	st.update(c, fail, now.Add(time.Hour*6), send)
+	// Escalation from normal error cooldown to risk verification fires immediately!
+	st.update(ctx, c, verification, now.Add(2*time.Hour), send, nil)
+	if len(sent) != 2 || sent[1].Title != riskTitle || !sent[1].Urgent || st.AlertKind != alertKindRisk {
+		t.Fatal("risk escalation suppressed during normal cooldown", st, sent)
+	}
+	// Subsequent risk error inside cooldown is properly suppressed.
+	st.update(ctx, c, verification, now.Add(3*time.Hour), send, nil)
 	if len(sent) != 2 {
-		t.Fatal("cooldown")
+		t.Fatal("duplicate risk alert inside cooldown", sent)
 	}
-	st.update(c, nil, now, send)
-	if len(sent) != 3 || st.Failures != 0 || st.Notified != 0 || st.LastError != nil {
-		t.Fatal(st)
+	// After cooldown elapses, alert fires again.
+	st.update(ctx, c, fail, now.Add(8*time.Hour), send, nil)
+	if len(sent) != 3 || st.AlertKind != alertKindError {
+		t.Fatal("cooldown", len(sent), st)
 	}
-	if _, ok := st.health(20, now); !ok {
+	st.update(ctx, c, nil, now.Add(9*time.Hour), send, nil)
+	if len(sent) != 4 || sent[3].Urgent || st.Failures != 0 || st.Notified != 0 || st.LastError != nil || st.AlertKind != "" {
+		t.Fatal(st, sent)
+	}
+	if _, ok := st.health(20, now.Add(9*time.Hour)); !ok {
 		t.Fatal("healthy")
 	}
-	if msg, ok := st.health(20, now.Add(time.Hour)); ok || !strings.Contains(msg, "STALE") {
+	if msg, ok := st.health(20, now.Add(10*time.Hour)); ok || !strings.Contains(msg, "STALE") {
 		t.Fatal(msg)
 	}
 	st.LastSuccess = ""
 	if _, ok := st.health(20, now); ok {
 		t.Fatal("missing timestamp")
 	}
-	st.update(c, verification, now, send)
-	if len(sent) != 4 || sent[3] != riskTitle {
+	st.update(ctx, c, verification, now, send, nil)
+	if len(sent) != 5 || sent[4].Title != riskTitle {
 		t.Fatal(sent)
 	}
-	st.update(c, nil, now, func(string, string) bool { return false })
+	st.update(ctx, c, nil, now, func(context.Context, notification) error { return errors.New("bark down") }, nil)
 	if st.State != "HEALTHY" {
 		t.Fatal("failed recovery")
 	}
-	st.update(c, fail, now, send)
-	st.update(c, nil, now, send)
-	if len(sent) != 4 {
+	st.update(ctx, c, fail, now, send, nil)
+	st.update(ctx, c, nil, now, send, nil)
+	if len(sent) != 5 {
 		t.Fatal("unneeded recovery")
 	}
 }
 
+func TestCheckCancelDoesNotPolluteStatus(t *testing.T) {
+	t.Parallel()
+	a, _, _ := newTestApp(t)
+	if err := saveJSON(a.path(statusFile), status{State: "HEALTHY", LastSuccess: "2026-12-12 10:00:00"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.schoolClient = func(cs []cookie) *session {
+		return &session{
+			Client: &http.Client{
+				Jar:           newJar(cs),
+				CheckRedirect: noRedirect,
+				Transport: transport(func(r *http.Request) (*http.Response, error) {
+					cancel()
+					return nil, context.Canceled
+				}),
+			},
+			app: a,
+		}
+	}
+	var c config
+	c.Interval = 20
+	c.Threshold = 1
+	c.Cooldown = 6
+	err := a.check(ctx, c, false, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	st, loadErr := a.loadStatus()
+	if loadErr != nil || st.State != "HEALTHY" || st.Failures != 0 {
+		t.Fatalf("signal cancellation corrupted status: %+v (%v)", st, loadErr)
+	}
+}
+
 func TestDuplicateKeys(t *testing.T) {
+	t.Parallel()
 	a, b := grade{Term: "T", No: "1", Score: "58", ID: "a"}, grade{Term: "T", No: "1", Score: "60", ID: "b"}
 	old := map[string]string{"T|1": "60", "T|1|b": "80"}
 	got := keys([]grade{b, a}, old)

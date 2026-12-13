@@ -6,21 +6,40 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 )
 
+const (
+	defaultInterval  = 20
+	defaultThreshold = 2
+	defaultCooldown  = 6
+	maxCooldownHours = 24 * 365
+)
+
+type jwxtConfig struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+type barkConfig struct {
+	Key    string `json:"key"`
+	Server string `json:"server"`
+	Group  string `json:"group"`
+	Sound  string `json:"sound"`
+	TTL    *int   `json:"ttl"`
+}
+
 type config struct {
-	JWXT struct{ Username, Password string }
-	Bark struct {
-		Key, Server, Group, Sound string
-		TTL                       *int
-	}
+	JWXT      jwxtConfig
+	Bark      barkConfig
 	Interval  int
 	Threshold int
 	Cooldown  float64
 	Heartbeat string
+	Warnings  []string
 }
 
 func validHTTPS(raw string, query bool) bool {
@@ -40,11 +59,37 @@ func number(s string) (float64, bool) {
 	return n, err == nil && !math.IsNaN(n) && !math.IsInf(n, 0)
 }
 
-func loadConfig() (config, error) {
+func unknownKeys(prefix string, raw map[string]json.RawMessage, allowed ...string) []string {
+	var extra []string
+	for k := range raw {
+		if !slices.Contains(allowed, k) {
+			if prefix != "" {
+				extra = append(extra, prefix+"."+k)
+			} else {
+				extra = append(extra, k)
+			}
+		}
+	}
+	slices.Sort(extra)
+	return extra
+}
+
+func (a *app) loadConfig() (config, error) {
+	return loadConfig(a.path(configFile))
+}
+
+func loadConfig(path string) (config, error) {
 	var c config
 	var raw map[string]json.RawMessage
-	if err := readJSON(configFile, &raw); err != nil {
+	if err := readJSON(path, &raw); err != nil {
 		return c, err
+	}
+	if raw == nil {
+		return c, errors.New("配置文件必须是 JSON 对象")
+	}
+	var jwxtRaw, barkRaw map[string]json.RawMessage
+	if json.Unmarshal(raw["jwxt"], &jwxtRaw) != nil || jwxtRaw == nil || json.Unmarshal(raw["bark"], &barkRaw) != nil || barkRaw == nil {
+		return c, errors.New("jwxt 或 bark 配置无效，请检查字段类型")
 	}
 	b := &c.Bark
 	b.Server = "https://api.day.app"
@@ -52,10 +97,6 @@ func loadConfig() (config, error) {
 	b.Group = "Find-Score"
 	if json.Unmarshal(raw["jwxt"], &c.JWXT) != nil || json.Unmarshal(raw["bark"], b) != nil {
 		return c, errors.New("jwxt 或 bark 配置无效，请检查字段类型")
-	}
-	var bark map[string]json.RawMessage
-	if err := json.Unmarshal(raw["bark"], &bark); err != nil {
-		return c, err
 	}
 	c.JWXT.Username = strings.TrimSpace(c.JWXT.Username)
 	if c.JWXT.Username == "" || c.JWXT.Password == "" {
@@ -67,9 +108,10 @@ func loadConfig() (config, error) {
 	if b.Key == "" || strings.ContainsAny(b.Key, "/?#") || b.Group == "" || b.Sound == "" {
 		return c, errors.New("请检查 bark.key、group 和 sound")
 	}
-	for k, v := range bark {
-		if string(v) == "null" && (k == "server" || k == "group" || k == "sound" || k == "ttl") {
-			return c, fmt.Errorf("bark.%s 不能为 null", k)
+	for k, v := range barkRaw {
+		lk := strings.ToLower(k)
+		if string(v) == "null" && (lk == "server" || lk == "group" || lk == "sound" || lk == "ttl") {
+			return c, fmt.Errorf("bark.%s 不能为 null", lk)
 		}
 	}
 	if b.TTL != nil && *b.TTL < 0 {
@@ -85,9 +127,9 @@ func loadConfig() (config, error) {
 		}
 		c.Heartbeat = strings.TrimSpace(c.Heartbeat)
 	}
-	c.Interval = 20
-	c.Threshold = 2
-	c.Cooldown = 6
+	c.Interval = defaultInterval
+	c.Threshold = defaultThreshold
+	c.Cooldown = defaultCooldown
 	for _, key := range []string{"interval_minutes", "alert_failure_threshold", "alert_cooldown_hours"} {
 		v, ok := raw[key]
 		if !ok {
@@ -102,6 +144,9 @@ func loadConfig() (config, error) {
 			return c, fmt.Errorf("%s 必须是正数", key)
 		}
 		if key == "alert_cooldown_hours" {
+			if n > maxCooldownHours {
+				return c, fmt.Errorf("%s 不能超过 %d 小时", key, maxCooldownHours)
+			}
 			c.Cooldown = n
 			continue
 		}
@@ -113,6 +158,13 @@ func loadConfig() (config, error) {
 		} else {
 			c.Threshold = int(n)
 		}
+	}
+	var extra []string
+	extra = append(extra, unknownKeys("", raw, "jwxt", "bark", "interval_minutes", "alert_failure_threshold", "alert_cooldown_hours", "heartbeat_url")...)
+	extra = append(extra, unknownKeys("jwxt", jwxtRaw, "username", "password")...)
+	extra = append(extra, unknownKeys("bark", barkRaw, "key", "server", "group", "sound", "ttl")...)
+	if len(extra) > 0 {
+		c.Warnings = append(c.Warnings, "发现未知配置字段: "+strings.Join(extra, ", "))
 	}
 	return c, nil
 }

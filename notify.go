@@ -2,67 +2,123 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"time"
 )
 
-var notifyClient = &http.Client{Timeout: 13 * time.Second, Transport: &http.Transport{}, CheckRedirect: noRedirect}
+type notification struct {
+	Title  string
+	Body   string
+	Urgent bool
+}
 
-func deliver(raw string, payload map[string]any) bool {
+func defaultNotifyClient() *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	return &http.Client{Timeout: 13 * time.Second, Transport: t, CheckRedirect: noRedirect}
+}
+
+func (a *app) deliver(ctx context.Context, raw string, payload map[string]any) error {
 	if !validHTTPS(raw, true) {
-		return false
+		return errors.New("通知地址必须是有效的 https 地址")
 	}
-	method, attempts := "GET", 2
+	method, attempts := http.MethodGet, 2
 	var body []byte
 	if payload != nil {
-		method, attempts = "POST", 3
+		method, attempts = http.MethodPost, 3
 		body, _ = json.Marshal(payload)
 	}
+	client := a.notifyClient
+	if client == nil {
+		client = defaultNotifyClient()
+	}
+	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
-			time.Sleep(time.Second << (i - 1))
+			if err := sleepCtx(ctx, time.Second<<(i-1)); err != nil {
+				return err
+			}
 		}
-		req, err := http.NewRequest(method, raw, bytes.NewReader(body))
+		var bodyReader io.Reader
+		if body != nil {
+			bodyReader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, raw, bodyReader)
 		if err != nil {
-			return false
+			return errors.New("构造通知请求失败")
 		}
+		req.Header.Set("User-Agent", "Find-Score/"+version)
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		r, err := notifyClient.Do(req)
+		r, err := client.Do(req)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return err
+			}
+			lastErr = errors.New(safeNetErr(err))
+			if isPermanentTLSErr(err) {
+				break
+			}
 			continue
 		}
-		data, err := io.ReadAll(io.LimitReader(r.Body, 65537))
+		data, readErr := io.ReadAll(io.LimitReader(r.Body, 65537))
 		r.Body.Close()
-		if r.StatusCode >= 300 && r.StatusCode < 500 {
-			return false
+		if r.StatusCode >= 300 && r.StatusCode < 500 && r.StatusCode != http.StatusTooManyRequests {
+			return fmt.Errorf("HTTP %d", r.StatusCode)
 		}
-		if r.StatusCode/100 == 2 && err == nil {
+		if r.StatusCode == http.StatusTooManyRequests || r.StatusCode >= 500 {
+			lastErr = fmt.Errorf("HTTP %d", r.StatusCode)
+			continue
+		}
+		if r.StatusCode/100 == 2 {
+			if readErr != nil {
+				lastErr = errors.New(safeNetErr(readErr))
+				continue
+			}
 			if payload == nil {
-				return true
+				return nil
+			}
+			if len(data) > 65536 {
+				lastErr = errors.New("响应体过大")
+				continue
 			}
 			var reply struct{ Code int }
-			if len(data) <= 65536 && json.Unmarshal(data, &reply) == nil && reply.Code == 200 {
-				return true
+			if json.Unmarshal(data, &reply) != nil {
+				lastErr = errors.New("响应 JSON 无效")
+				continue
 			}
+			if reply.Code == 200 {
+				return nil
+			}
+			lastErr = fmt.Errorf("Bark 返回异常 (code=%d)", reply.Code)
+			if reply.Code >= 400 && reply.Code < 500 && reply.Code != http.StatusTooManyRequests {
+				return lastErr
+			}
+			continue
 		}
+		lastErr = fmt.Errorf("HTTP %d", r.StatusCode)
 	}
-	return false
+	if lastErr == nil {
+		return errors.New("请求失败")
+	}
+	return lastErr
 }
 
-func (c config) send(title, body string) bool {
+func (a *app) send(ctx context.Context, c config, msg notification) error {
 	b := c.Bark
-	data := map[string]any{"title": title, "body": body, "group": b.Group, "sound": b.Sound}
+	data := map[string]any{"title": msg.Title, "body": msg.Body, "group": b.Group, "sound": b.Sound}
 	if b.TTL != nil {
 		data["ttl"] = *b.TTL
 	}
-	if title == alertTitle || title == riskTitle {
+	if msg.Urgent {
 		data["sound"] = "alarm"
 		data["level"] = "timeSensitive"
 	}
-	return deliver(b.Server+"/"+url.PathEscape(b.Key)+"/", data)
+	return a.deliver(ctx, b.Server+"/"+url.PathEscape(b.Key)+"/", data)
 }

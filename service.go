@@ -2,17 +2,25 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
-	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const label = "com.hhhhollow.gradeMonitor"
+
+func xmlEscape(s string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
 
 func plist(exe, dir string, minutes int) []byte {
 	return fmt.Appendf(nil, `<?xml version="1.0" encoding="UTF-8"?>
@@ -30,20 +38,25 @@ func plist(exe, dir string, minutes int) []byte {
 <key>StandardOutPath</key><string>/dev/null</string>
 <key>StandardErrorPath</key><string>%[3]s/launchd.stderr.log</string>
 </dict></plist>
-`, label, html.EscapeString(exe), html.EscapeString(dir), minutes*60)
+`, label, xmlEscape(exe), xmlEscape(dir), minutes*60)
 }
 
 var unloaded = errors.New("后台任务未加载")
 
-func launch(args ...string) error {
-	out, err := exec.Command("/bin/launchctl", args...).CombinedOutput()
+func launch(ctx context.Context, args ...string) error {
+	out, err := exec.CommandContext(ctx, "/bin/launchctl", args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("launchctl %s: %w %s", args[0], err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-func service(action, exe, dir string) error {
+func launchPrint(ctx context.Context, target string) ([]byte, bool) {
+	info, err := exec.CommandContext(ctx, "/bin/launchctl", "print", target).Output()
+	return info, err == nil
+}
+
+func (a *app) service(ctx context.Context, action string) error {
 	if runtime.GOOS != "darwin" {
 		return errors.New("后台服务仅支持 macOS")
 	}
@@ -54,38 +67,44 @@ func service(action, exe, dir string) error {
 	path := filepath.Join(home, "Library", "LaunchAgents", label+".plist")
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	target := domain + "/" + label
-	c, configErr := loadConfig()
+	c, configErr := a.loadConfig()
 	if configErr != nil && action != "stop" && action != "status" {
 		return configErr
 	}
-	def := plist(exe, dir, c.Interval)
+	def := plist(a.exe, a.dir, c.Interval)
 	if action == "render" {
-		_, err = os.Stdout.Write(def)
+		_, err = a.stdout.Write(def)
 		return err
 	}
-	info, err := exec.Command("/bin/launchctl", "print", target).Output()
-	loaded := err == nil
+	info, loaded := launchPrint(ctx, target)
 	if action == "status" {
-		fmt.Println("定义文件:", path)
+		fmt.Fprintln(a.stdout, "定义文件:", path)
 		for _, line := range strings.Split(string(info), "\n") {
 			line = strings.TrimSpace(line)
 			if strings.HasPrefix(line, "state =") || strings.HasPrefix(line, "runs =") || strings.HasPrefix(line, "last exit code =") {
-				fmt.Println(line)
+				fmt.Fprintln(a.stdout, line)
 			}
 		}
-		current, err := os.ReadFile(path)
-		valid := err == nil && bytes.Equal(current, def) && configErr == nil
-		if valid {
-			fmt.Println("后台程序:", exe)
-		} else {
-			fmt.Println("后台任务定义缺失或已过期，请执行 find-score restart")
+		if configErr != nil {
+			fmt.Fprintf(a.stdout, "配置状态: 无效 (%v)\n", configErr)
 		}
-		ok, err := printHealth(max(c.Interval, 1))
+		current, readErr := os.ReadFile(path)
+		valid := readErr == nil && bytes.Equal(current, def) && configErr == nil
+		if valid {
+			fmt.Fprintln(a.stdout, "后台程序:", a.exe)
+		} else {
+			fmt.Fprintln(a.stdout, "后台任务定义缺失或已过期，请执行 find-score restart")
+		}
+		interval := c.Interval
+		if configErr != nil || interval <= 0 {
+			interval = defaultInterval
+		}
+		ok, err := a.printHealth(interval)
 		if err != nil {
 			return err
 		}
-		fmt.Println("=== 最近日志 ===")
-		if err = logs(15); err != nil {
+		fmt.Fprintln(a.stdout, "=== 最近日志 ===")
+		if err = a.logs(15); err != nil {
 			return err
 		}
 		if !loaded {
@@ -101,15 +120,29 @@ func service(action, exe, dir string) error {
 	}
 	if action == "stop" {
 		if loaded {
-			if err = launch("bootout", target); err != nil {
+			if err = launch(ctx, "bootout", target); err != nil {
 				return err
 			}
 		}
 		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		fmt.Println("后台任务已停止")
+		fmt.Fprintln(a.stdout, "后台任务已停止")
 		return nil
+	}
+	if loaded {
+		if err = launch(ctx, "bootout", target); err != nil {
+			return err
+		}
+		// launchctl bootout can finish tearing down asynchronously; wait briefly before re-bootstrapping.
+		for range 10 {
+			if _, still := launchPrint(ctx, target); !still {
+				break
+			}
+			if err = sleepCtx(ctx, 200*time.Millisecond); err != nil {
+				return err
+			}
+		}
 	}
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -117,17 +150,23 @@ func service(action, exe, dir string) error {
 	if err = atomicWrite(path, def); err != nil {
 		return err
 	}
-	if loaded {
-		if err = launch("bootout", target); err != nil {
-			return err
+	if err = launch(ctx, "enable", target); err != nil {
+		return err
+	}
+	var bootErr error
+	for i := range 3 {
+		if i > 0 {
+			if err = sleepCtx(ctx, time.Duration(i)*300*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		if bootErr = launch(ctx, "bootstrap", domain, path); bootErr == nil {
+			break
 		}
 	}
-	if err = launch("enable", target); err != nil {
-		return err
+	if bootErr != nil {
+		return bootErr
 	}
-	if err = launch("bootstrap", domain, path); err != nil {
-		return err
-	}
-	fmt.Println("后台任务已加载:", path)
+	fmt.Fprintln(a.stdout, "后台任务已加载:", path)
 	return nil
 }

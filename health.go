@@ -1,19 +1,22 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/url"
 	"os"
 	"strings"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
-	alertTitle = "⚠️ Find-Score 监控异常"
-	riskTitle  = "⚠️ Find-Score 风控告警"
+	alertTitle     = "⚠️ Find-Score 监控异常"
+	riskTitle      = "⚠️ Find-Score 风控告警"
+	alertKindError = "error"
+	alertKindRisk  = "risk"
 )
 
 type status struct {
@@ -23,11 +26,12 @@ type status struct {
 	ErrorAt     string  `json:"last_error_at,omitempty"`
 	Failures    int     `json:"consecutive_failures"`
 	Notified    float64 `json:"last_error_notified_at"`
+	AlertKind   string  `json:"last_alert_type,omitempty"`
 }
 
-func loadStatus() (status, error) {
+func (a *app) loadStatus() (status, error) {
 	var st status
-	err := readJSON(statusFile, &st)
+	err := readJSON(a.path(statusFile), &st)
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) && !os.IsNotExist(err) {
 		return status{}, err
@@ -66,23 +70,23 @@ func (st status) health(interval int, now time.Time) (string, bool) {
 	return "🔴 " + state + detail, false
 }
 
-func printHealth(interval int) (bool, error) {
-	st, err := loadStatus()
+func (a *app) printHealth(interval int) (bool, error) {
+	st, err := a.loadStatus()
 	if err != nil {
 		return false, err
 	}
 	summary, ok := st.health(interval, time.Now())
-	fmt.Println("健康状态:", summary)
+	fmt.Fprintln(a.stdout, "健康状态:", summary)
 	if st.LastSuccess != "" {
-		fmt.Println("上次成功:", st.LastSuccess)
+		fmt.Fprintln(a.stdout, "上次成功:", st.LastSuccess)
 	}
 	if st.LastError != nil {
-		fmt.Println("最近异常:", *st.LastError)
+		fmt.Fprintln(a.stdout, "最近异常:", *st.LastError)
 	}
 	return ok, nil
 }
 
-func (st *status) update(c config, failure error, now time.Time, send func(string, string) bool) {
+func (st *status) update(ctx context.Context, c config, failure error, now time.Time, send func(context.Context, notification) error, logf func(string, ...any)) {
 	stamp := now.Format(time.DateTime)
 	if failure == nil {
 		if st.State == "UNHEALTHY" && st.Notified > 0 {
@@ -95,8 +99,8 @@ func (st *status) update(c config, failure error, now time.Time, send func(strin
 			if st.Failures > 1 {
 				body += fmt.Sprintf("\n持续异常次数：%d 次", st.Failures)
 			}
-			if !send("🟢 Find-Score 恢复正常", body) {
-				log.Print("恢复通知发送失败")
+			if err := send(ctx, notification{Title: "🟢 Find-Score 恢复正常", Body: body}); err != nil && logf != nil {
+				logf("恢复通知发送失败: %v", err)
 			}
 		}
 		*st = status{State: "HEALTHY", LastSuccess: stamp, ErrorAt: st.ErrorAt}
@@ -105,6 +109,7 @@ func (st *status) update(c config, failure error, now time.Time, send func(strin
 	if st.State != "UNHEALTHY" {
 		st.Failures = 0
 		st.Notified = 0
+		st.AlertKind = ""
 	}
 	msg := failure.Error()
 	st.State = "UNHEALTHY"
@@ -112,35 +117,41 @@ func (st *status) update(c config, failure error, now time.Time, send func(strin
 	st.LastError = &msg
 	st.Failures++
 	risk := errors.Is(failure, verification)
+	escalated := risk && st.AlertKind != alertKindRisk
 	seconds := float64(now.Unix())
 	if st.Notified > 0 {
-		if seconds-st.Notified < c.Cooldown*3600 {
+		if !escalated && seconds-st.Notified < c.Cooldown*3600 {
 			return
 		}
 	} else if !risk && st.Failures < c.Threshold {
 		return
 	}
 	title, body := alertTitle, "成绩监控运行失败："+msg+"\n若持续失败请检查网络或执行 find-score check 排查。"
+	kind := alertKindError
 	if risk {
 		title, body = riskTitle, verification.Error()
+		kind = alertKindRisk
 	}
-	if send(title, body) {
+	if err := send(ctx, notification{Title: title, Body: body, Urgent: true}); err == nil {
 		st.Notified = seconds
-		log.Print("已发送异常告警")
-	} else {
-		log.Print("异常告警发送失败")
+		st.AlertKind = kind
+		if logf != nil {
+			logf("已发送异常告警")
+		}
+	} else if logf != nil {
+		logf("异常告警发送失败: %v", err)
 	}
 }
 
-func check(c config, manual, always bool) error {
+func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 	wait := time.Duration(0)
 	if manual {
 		wait = 15 * time.Second
 	}
-	f, err := lock(wait)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
+	f, err := a.lock(ctx, wait)
+	if errors.Is(err, unix.EWOULDBLOCK) {
 		if manual {
-			fmt.Println("⏳ 后台正在查询中，请稍后再试")
+			fmt.Fprintln(a.stdout, "⏳ 后台正在查询中，请稍后再试")
 		}
 		return nil
 	}
@@ -148,29 +159,35 @@ func check(c config, manual, always bool) error {
 		return err
 	}
 	defer f.Close()
-	out, err := openLog()
+	closeLog, err := a.openLog()
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	defer log.SetOutput(os.Stderr)
-	st, err := loadStatus()
+	defer closeLog()
+	st, err := a.loadStatus()
 	if err != nil {
 		return err
 	}
-	s := newSession(nil)
+	s := a.newSession(nil)
 	defer s.CloseIdleConnections()
-	gs, err := s.fetch(c)
+	send := func(sendCtx context.Context, msg notification) error {
+		return a.send(sendCtx, c, msg)
+	}
+	gs, err := s.fetch(ctx, c)
 	var summary string
 	if err == nil {
-		summary, err = s.compare(c, gs, always, c.send)
+		summary, err = s.compare(ctx, c, gs, always, send)
+	}
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		a.logf("收到中断信号，已取消本次查询")
+		return err
 	}
 	if err != nil {
-		log.Print(err)
+		a.logError(err)
 	}
-	st.update(c, err, time.Now(), c.send)
-	if saveErr := saveJSON(statusFile, st); saveErr != nil {
-		log.Print(saveErr)
+	st.update(ctx, c, err, time.Now(), send, a.logf)
+	if saveErr := saveJSON(a.path(statusFile), st); saveErr != nil {
+		a.logError(saveErr)
 		return errors.Join(err, saveErr)
 	}
 	if err != nil {
@@ -178,14 +195,14 @@ func check(c config, manual, always bool) error {
 	}
 	if c.Heartbeat != "" {
 		u, _ := url.Parse(c.Heartbeat)
-		if deliver(c.Heartbeat, nil) {
-			log.Printf("已发送外部心跳 (%s)", u.Hostname())
+		if hbErr := a.deliver(ctx, c.Heartbeat, nil); hbErr == nil {
+			a.logf("已发送外部心跳 (%s)", u.Hostname())
 		} else {
-			log.Printf("外部心跳发送失败 (%s)", u.Hostname())
+			a.logf("外部心跳发送失败 (%s): %v", u.Hostname(), hbErr)
 		}
 	}
 	if manual {
-		fmt.Println(summary)
+		fmt.Fprintln(a.stdout, summary)
 	}
 	return nil
 }

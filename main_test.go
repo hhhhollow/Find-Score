@@ -1,43 +1,70 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
+func newTestApp(t *testing.T) (*app, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	dir := t.TempDir()
+	a := &app{
+		dir:          dir,
+		exe:          filepath.Join(dir, "find-score"),
+		stdin:        strings.NewReader(""),
+		stdout:       &stdout,
+		stderr:       &stderr,
+		notifyClient: defaultNotifyClient(),
+	}
+	return a, &stdout, &stderr
+}
+
 func TestConfig(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, configFile)
 	valid := `{"jwxt":{"username":"2024012345","password":" hidden "},"bark":{"key":"secret"}}`
-	if err := atomicWrite(configFile, []byte(valid)); err != nil {
+	if err := atomicWrite(cfgPath, []byte(valid)); err != nil {
 		t.Fatal(err)
 	}
-	c, err := loadConfig()
-	if err != nil || c.Interval != 20 || c.Cooldown != 6 || c.Threshold != 2 || c.Bark.Server != "https://api.day.app" || c.JWXT.Password != " hidden " || c.Bark.TTL != nil {
-		t.Fatal("defaults", err)
+	c, err := loadConfig(cfgPath)
+	if err != nil || c.Interval != 20 || c.Cooldown != 6 || c.Threshold != 2 || c.Bark.Server != "https://api.day.app" || c.JWXT.Password != " hidden " || c.Bark.TTL != nil || len(c.Warnings) != 0 {
+		t.Fatal("defaults", err, c.Warnings)
 	}
-	for _, bad := range []string{"\xff", "null", "[]", `{"users":[]}`, `{"jwxt":null}`} {
-		if err = atomicWrite(configFile, []byte(bad)); err != nil {
+	// Unknown field triggers non-fatal warning.
+	withTypo := `{"jwxt":{"username":"2024012345","password":"pw"},"bark":{"key":"secret","extra":1},"intervel_minutes":10}`
+	if err := atomicWrite(cfgPath, []byte(withTypo)); err != nil {
+		t.Fatal(err)
+	}
+	c, err = loadConfig(cfgPath)
+	if err != nil || len(c.Warnings) != 1 || !strings.Contains(c.Warnings[0], "intervel_minutes") || !strings.Contains(c.Warnings[0], "bark.extra") {
+		t.Fatal("expected unknown field warning", err, c.Warnings)
+	}
+	for _, bad := range []string{"\xff", "{bad", "null", "[]", `{"users":[]}`, `{"jwxt":null}`, `{"jwxt":{"username":"u","password":"p"},"bark":{"key":"k","TTL":null}}`, `{"jwxt":{"username":"u","password":"p"},"bark":{"key":"k","Server":null}}`} {
+		if err = atomicWrite(cfgPath, []byte(bad)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = loadConfig(); err == nil {
-			t.Error("bad config accepted")
+		if _, err = loadConfig(cfgPath); err == nil {
+			t.Error("bad config accepted:", bad)
 		}
 	}
 	for field, invalid := range map[string][]any{
 		"interval_minutes":        {0, -1, 1.5, true, nil, "NaN", "Inf"},
 		"alert_failure_threshold": {0, -1, 1.5, true, nil, "invalid"},
-		"alert_cooldown_hours":    {0, -1, "-Inf", false, nil, "invalid"},
+		"alert_cooldown_hours":    {0, -1, "-Inf", false, nil, "invalid", 1e308, maxCooldownHours + 1},
 		"heartbeat_url":           {"", nil, 123, "http://a", "https://u:p@a", "https://a#f", "https://a/x y", "https://:443"},
 		"key":                     {"", "///", "a/b", "a?b", "#", nil},
 		"ttl":                     {-1, "5", false, nil, 1.5},
@@ -45,6 +72,7 @@ func TestConfig(t *testing.T) {
 	} {
 		for i, bad := range invalid {
 			t.Run(fmt.Sprintf("%s%d", field, i), func(t *testing.T) {
+				subPath := filepath.Join(t.TempDir(), configFile)
 				var m map[string]any
 				if err := json.Unmarshal([]byte(valid), &m); err != nil {
 					t.Fatal(err)
@@ -54,10 +82,10 @@ func TestConfig(t *testing.T) {
 				} else {
 					m[field] = bad
 				}
-				if err := saveJSON(configFile, m); err != nil {
+				if err := saveJSON(subPath, m); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := loadConfig(); err == nil {
+				if _, err := loadConfig(subPath); err == nil {
 					t.Fatal("accepted invalid value", bad)
 				}
 			})
@@ -65,41 +93,33 @@ func TestConfig(t *testing.T) {
 	}
 }
 
-func output(t *testing.T, args ...string) string {
+func runOut(t *testing.T, a *app, stdout *bytes.Buffer, args ...string) string {
 	t.Helper()
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	prev := os.Stdout
-	os.Stdout = w
-	defer func() { os.Stdout = prev; r.Close() }()
-	err = run(args)
-	w.Close()
-	if err != nil {
+	stdout.Reset()
+	if err := a.run(context.Background(), args); err != nil {
 		t.Fatal(args, err)
 	}
-	data, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(data)
+	return stdout.String()
 }
 
 func TestCLI(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	t.Setenv("FIND_SCORE_HOME", dir)
+	t.Parallel()
+	a, stdout, _ := newTestApp(t)
 	data := `{"jwxt":{"username":"2024012345","password":"secret"},"bark":{"key":"secret","ttl":0},"interval_minutes":"10","alert_cooldown_hours":"2.5","alert_failure_threshold":3,"heartbeat_url":"https://monitor.test/token?x=secret"}`
-	for path, raw := range map[string]string{configFile: data, cookieFile: `{"_WEU":"secret","GS_SESSIONID":"secret"}`, logFile: "first\nsecond\n", statusFile: `{"status":"HEALTHY","last_success_at":"2000-01-01 00:00:00"}`} {
-		if err := atomicWrite(path, []byte(raw)); err != nil {
+	for name, raw := range map[string]string{
+		configFile: data,
+		cookieFile: `{"_WEU":"secret","GS_SESSIONID":"secret"}`,
+		logFile:    "first\nsecond\n",
+		statusFile: `{"status":"HEALTHY","last_success_at":"2000-01-01 00:00:00"}`,
+	} {
+		if err := atomicWrite(a.path(name), []byte(raw)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, cmd := range []string{"config", "cookie", "check -h", "--version", "--help", "logs -n 1", "logs --lines 0"} {
-		got := output(t, strings.Fields(cmd)...)
+		got := runOut(t, a, stdout, strings.Fields(cmd)...)
 		if got == "" || strings.Contains(got, "secret") || strings.Contains(got, "token") || strings.Contains(got, "2024012345") {
-			t.Fatal("empty or unsafe output", cmd)
+			t.Fatal("empty or unsafe output", cmd, got)
 		}
 		switch cmd {
 		case "config":
@@ -107,8 +127,8 @@ func TestCLI(t *testing.T) {
 				t.Error(got)
 			}
 		case "cookie":
-			if !strings.Contains(got, "_WEU") {
-				t.Error(got)
+			if !strings.Contains(got, "GS_SESSIONID, _WEU") {
+				t.Error("expected sorted cookie names, got:", got)
 			}
 		case "logs -n 1":
 			if got != "second\n" {
@@ -120,39 +140,46 @@ func TestCLI(t *testing.T) {
 			}
 		}
 	}
+	// Empty log file prints 暂无日志 instead of a blank line.
+	if err := atomicWrite(a.path(logFile), []byte("  \n")); err != nil {
+		t.Fatal(err)
+	}
+	if got := runOut(t, a, stdout, "logs"); strings.TrimSpace(got) != "暂无日志" {
+		t.Fatal("empty log output:", got)
+	}
 	for _, args := range []string{"cookie -i --clear", "cookie -i secret", "cookie secret", "logs -n -1", "bad", "check --bad"} {
-		if !errors.Is(run(strings.Fields(args)), usage) {
+		if !errors.Is(a.run(context.Background(), strings.Fields(args)), usage) {
 			t.Fatal(args)
 		}
 	}
-	if _, err := os.Stat(cookieFile); err != nil {
+	if _, err := os.Stat(a.path(cookieFile)); err != nil {
 		t.Fatal("lost cookies")
 	}
-	output(t, "cookie", "--clear")
-	if _, err := os.Stat(cookieFile); !os.IsNotExist(err) {
+	runOut(t, a, stdout, "cookie", "--clear")
+	if _, err := os.Stat(a.path(cookieFile)); !os.IsNotExist(err) {
 		t.Fatal("clear")
 	}
-	f, err := lock(0)
+	f, err := a.lock(context.Background(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if _, err = lock(0); !errors.Is(err, syscall.EWOULDBLOCK) {
+	if _, err = a.lock(context.Background(), 0); !errors.Is(err, unix.EWOULDBLOCK) {
 		t.Fatal("missing lock", err)
 	}
-	if err = run(nil); err != nil {
+	if err = a.run(context.Background(), nil); err != nil {
 		t.Fatal("contention", err)
 	}
-	if st, err := loadStatus(); err != nil || st.LastSuccess != "2000-01-01 00:00:00" {
+	if st, err := a.loadStatus(); err != nil || st.LastSuccess != "2000-01-01 00:00:00" {
 		t.Fatal("wrote status under lock")
 	}
-	if err = os.Remove(statusFile); err != nil {
+	if err = os.Remove(a.path(statusFile)); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.Mkdir(statusFile, 0700); err != nil {
+	if err = os.Mkdir(a.path(statusFile), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = loadStatus(); err == nil {
+	if _, err = a.loadStatus(); err == nil {
 		t.Fatal("ignored status read error")
 	}
 }
@@ -182,95 +209,149 @@ func TestPlist(t *testing.T) {
 }
 
 func TestDeliver(t *testing.T) {
-	prev := notifyClient
-	defer func() { notifyClient = prev }()
+	t.Parallel()
+	a, _, _ := newTestApp(t)
 	var c config
 	c.Bark.Server = "https://notify.test"
-	c.Bark.Key = "key"
+	c.Bark.Key = "SUPER_SECRET_KEY"
 	zero := 0
 	c.Bark.TTL = &zero
 	count := 0
-	notifyClient = &http.Client{Timeout: time.Second, CheckRedirect: noRedirect, Transport: transport(func(r *http.Request) (*http.Response, error) {
+	a.notifyClient = &http.Client{Timeout: time.Second, CheckRedirect: noRedirect, Transport: transport(func(r *http.Request) (*http.Response, error) {
 		count++
 		if r.URL.Host != "notify.test" {
 			t.Fatal("followed unsafe redirect")
 		}
-		if r.Method == "GET" {
+		if !strings.HasPrefix(r.Header.Get("User-Agent"), "Find-Score/") {
+			t.Fatal("missing custom User-Agent:", r.Header.Get("User-Agent"))
+		}
+		if r.Method == http.MethodGet {
 			if r.URL.Path == "/redirect" {
 				resp := response(r, 302, "")
 				resp.Header.Set("Location", "https://evil.test")
 				return resp, nil
 			}
+			if r.URL.Path == "/ratelimit" && count == 5 {
+				return response(r, 429, ""), nil
+			}
 			return response(r, 204, ""), nil
 		}
-		if r.URL.Path != "/key/" || r.Method != "POST" {
-			t.Fatal("bad request")
+		if r.URL.Path != "/SUPER_SECRET_KEY/" || r.Method != http.MethodPost {
+			t.Fatal("bad request", r.URL.Path, r.Method)
 		}
 		var m map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&m); err != nil || m["ttl"] != float64(0) || m["level"] != "timeSensitive" || m["sound"] != "alarm" {
-			t.Fatal("bad alert")
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			t.Fatal("bad json")
+		}
+		if m["title"] == "bad-bark" {
+			return response(r, 200, `{"code":400,"message":"bad key"}`), nil
+		}
+		if m["ttl"] != float64(0) || m["level"] != "timeSensitive" || m["sound"] != "alarm" {
+			t.Fatal("bad urgent alert", m)
 		}
 		if count == 1 {
 			return response(r, 502, ""), nil
 		}
 		return response(r, 200, `{"code":200}`), nil
 	})}
-	if !c.send(alertTitle, "test") || count != 2 {
-		t.Fatal("retry")
+	ctx := context.Background()
+	if err := a.send(ctx, c, notification{Title: alertTitle, Body: "test", Urgent: true}); err != nil || count != 2 {
+		t.Fatal("retry", err, count)
 	}
-	if !deliver("https://notify.test/ping", nil) || deliver("https://notify.test/redirect", nil) || deliver("http://notify.test", nil) || count != 4 {
-		t.Fatal("heartbeat")
+	if err := a.deliver(ctx, "https://notify.test/ping?token=SECRET", nil); err != nil {
+		t.Fatal("heartbeat", err)
+	}
+	if err := a.deliver(ctx, "https://notify.test/redirect?token=SECRET", nil); err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Fatal("redirect leaked or succeeded", err)
+	}
+	if err := a.deliver(ctx, "http://notify.test?token=SECRET", nil); err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Fatal("http allowed or leaked", err)
+	}
+	// HTTP 429 should be retried.
+	if err := a.deliver(ctx, "https://notify.test/ratelimit", nil); err != nil || count != 6 {
+		t.Fatal("429 retry failed", err, count)
+	}
+	// Bark JSON code 400 should fail immediately without leaking key.
+	before := count
+	err := a.send(ctx, c, notification{Title: "bad-bark", Body: "x"})
+	if err == nil || count != before+1 || strings.Contains(err.Error(), "SUPER_SECRET_KEY") || !strings.Contains(err.Error(), "code=400") {
+		t.Fatal("bad bark code handling", err, count-before)
 	}
 }
 
-func TestLogRotation(t *testing.T) {
-	t.Chdir(t.TempDir())
-	if err := atomicWrite(logFile, make([]byte, 2<<20)); err != nil {
+func TestLogRotationAndTTYError(t *testing.T) {
+	t.Parallel()
+	a, _, stderr := newTestApp(t)
+	a.stderrIsTTY = true
+	if err := atomicWrite(a.path(logFile), make([]byte, 2<<20)); err != nil {
 		t.Fatal(err)
 	}
-	defer log.SetOutput(log.Writer())
-	f, err := openLog()
+	closeLog, err := a.openLog()
 	if err != nil {
 		t.Fatal(err)
 	}
-	log.Print("rotated")
-	if err = f.Close(); err != nil {
+	a.logf("rotated")
+	a.logError(errors.New("file-only-on-tty"))
+	if err = closeLog(); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(logFile + ".1"); err != nil || info.Size() != 2<<20 {
+	if info, err := os.Stat(a.path(logFile) + ".1"); err != nil || info.Size() != 2<<20 {
 		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(data), "rotated") {
-		t.Fatal(err)
+	data, err := os.ReadFile(a.path(logFile))
+	if err != nil || !strings.Contains(string(data), "rotated") || !strings.Contains(string(data), "file-only-on-tty") {
+		t.Fatal(err, string(data))
+	}
+	if strings.Contains(stderr.String(), "file-only-on-tty") {
+		t.Fatal("logError duplicated error to TTY stderr")
+	}
+	if !strings.Contains(stderr.String(), "rotated") {
+		t.Fatal("expected info log on TTY stderr")
 	}
 }
 
-func TestCookieImportPreservesOld(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	t.Setenv("FIND_SCORE_HOME", dir)
-	if err := atomicWrite(cookieFile, []byte(`{"session":"old"}`)); err != nil {
+func TestCookieImportPreservesOldAndUpdatesJar(t *testing.T) {
+	t.Parallel()
+	a, stdout, _ := newTestApp(t)
+	if err := atomicWrite(a.path(cookieFile), []byte(`{"session":"old"}`)); err != nil {
 		t.Fatal(err)
 	}
-	for _, input := range []string{"", `[{"value":"missing name"}]`, `[{"name":"a","value":"b","domain":"evil.test"}]`} {
-		r, w, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
+	for _, input := range []string{"", `[{"value":"missing name"}]`, `[{"name":"a","value":"b","domain":"evil.test"}]`, strings.Repeat("a", maxCookieInputBytes+10)} {
+		a.stdin = strings.NewReader(input)
+		err := a.run(context.Background(), []string{"cookie", "-i"})
+		if err == nil {
+			t.Fatal("accepted invalid input")
 		}
-		if _, err = w.WriteString(input); err != nil {
-			t.Fatal(err)
+		if raw, readErr := os.ReadFile(a.path(cookieFile)); readErr != nil || string(raw) != `{"session":"old"}` {
+			t.Fatal("lost session", readErr)
 		}
-		w.Close()
-		orig := os.Stdin
-		os.Stdin = r
-		err = run([]string{"cookie", "-i"})
-		os.Stdin = orig
-		r.Close()
-		if !errors.Is(err, errCookie) {
-			t.Fatal(err)
+	}
+	// Successful import with "Cookie: " prefix saves deduplicated + server-refreshed cookies.
+	a.schoolClient = func(cs []cookie) *session {
+		return &session{
+			Client: &http.Client{
+				Jar:           newJar(cs),
+				CheckRedirect: noRedirect,
+				Transport: transport(func(r *http.Request) (*http.Response, error) {
+					resp := response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[]}}}`)
+					resp.Header.Add("Set-Cookie", "_WEU=refreshed; Path=/")
+					return resp, nil
+				}),
+			},
+			app: a,
 		}
-		if raw, err := os.ReadFile(cookieFile); err != nil || string(raw) != `{"session":"old"}` {
-			t.Fatal("lost session", err)
-		}
+	}
+	a.stdin = strings.NewReader("Cookie: _WEU=initial; _WEU=dup; GS_SESSIONID=sid")
+	stdout.Reset()
+	if err := a.run(context.Background(), []string{"cookie", "-i"}); err != nil {
+		t.Fatal(err)
+	}
+	var saved []cookie
+	if err := readJSON(a.path(cookieFile), &saved); err != nil {
+		t.Fatal(err)
+	}
+	j := newJar(saved)
+	if len(saved) != 2 || j.value("_WEU") != "refreshed" || j.value("GS_SESSIONID") != "sid" {
+		t.Fatalf("expected deduplicated + refreshed cookies, got %+v", saved)
 	}
 }

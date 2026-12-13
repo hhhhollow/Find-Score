@@ -1,18 +1,20 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -23,7 +25,59 @@ const (
 	statusFile = "status.json"
 	caFile     = "ca_intermediates.pem"
 	logFile    = "grade_monitor.log"
+	lockFile   = ".grade_monitor.lock"
 )
+
+type app struct {
+	dir          string
+	exe          string
+	stdin        io.Reader
+	stdout       io.Writer
+	stderr       io.Writer
+	stdinIsTTY   bool
+	stderrIsTTY  bool
+	logger       *log.Logger
+	fileLogger   *log.Logger
+	notifyClient *http.Client
+	schoolClient func([]cookie) *session
+}
+
+func newApp(dir, exe string) *app {
+	return &app{
+		dir:          dir,
+		exe:          exe,
+		stdin:        os.Stdin,
+		stdout:       os.Stdout,
+		stderr:       os.Stderr,
+		stdinIsTTY:   term.IsTerminal(int(os.Stdin.Fd())),
+		stderrIsTTY:  term.IsTerminal(int(os.Stderr.Fd())),
+		notifyClient: defaultNotifyClient(),
+	}
+}
+
+func (a *app) path(name string) string {
+	return filepath.Join(a.dir, name)
+}
+
+func (a *app) logf(format string, args ...any) {
+	if a != nil && a.logger != nil {
+		a.logger.Printf(format, args...)
+	}
+}
+
+func (a *app) logError(err error) {
+	if a == nil || err == nil {
+		return
+	}
+	// Avoid duplicating the error on stderr when main() will also print it to an interactive terminal.
+	if a.stderrIsTTY && a.fileLogger != nil {
+		a.fileLogger.Print(err)
+		return
+	}
+	if a.logger != nil {
+		a.logger.Print(err)
+	}
+}
 
 func runtimeDir(exe string) (string, error) {
 	dir := os.Getenv("FIND_SCORE_HOME")
@@ -42,13 +96,30 @@ func runtimeDir(exe string) (string, error) {
 	return filepath.Abs(dir)
 }
 
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func readJSON(path string, v any) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	if !utf8.Valid(data) || json.Unmarshal(data, v) != nil {
-		return fmt.Errorf("%s 不是有效的 UTF-8 JSON 或字段类型有误", path)
+	if !utf8.Valid(data) {
+		return fmt.Errorf("%s 不是有效的 UTF-8 JSON", path)
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		return fmt.Errorf("%s JSON 解析失败: %w", path, err)
 	}
 	return nil
 }
@@ -58,6 +129,7 @@ func saveJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
+	data = append(data, '\n')
 	return atomicWrite(path, data)
 }
 
@@ -80,22 +152,33 @@ func atomicWrite(path string, data []byte) error {
 	return os.Rename(f.Name(), path)
 }
 
-func lock(wait time.Duration) (*os.File, error) {
-	f, err := os.OpenFile(".grade_monitor.lock", os.O_CREATE|os.O_RDWR, 0600)
+func (a *app) lock(ctx context.Context, wait time.Duration) (*os.File, error) {
+	f, err := os.OpenFile(a.path(lockFile), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
 	until := time.Now().Add(wait)
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) || !time.Now().Before(until) {
+		if errors.Is(err, unix.EINTR) {
+			if ctx.Err() != nil {
+				f.Close()
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) || !time.Now().Before(until) {
 			f.Close()
 			return nil, err
 		}
-		time.Sleep(300 * time.Millisecond)
+		step := min(300*time.Millisecond, time.Until(until))
+		if err := sleepCtx(ctx, step); err != nil {
+			f.Close()
+			return nil, err
+		}
 	}
 	if err = f.Truncate(0); err == nil {
 		_, err = fmt.Fprintln(f, os.Getpid())
@@ -107,23 +190,30 @@ func lock(wait time.Duration) (*os.File, error) {
 	return f, nil
 }
 
-func openLog() (*os.File, error) {
-	if info, err := os.Stat(logFile); err == nil && info.Size() >= 2<<20 {
-		if err = os.Rename(logFile+".1", logFile+".2"); err != nil && !os.IsNotExist(err) {
+func (a *app) openLog() (func() error, error) {
+	path := a.path(logFile)
+	if info, err := os.Stat(path); err == nil && info.Size() >= 2<<20 {
+		if err = os.Rename(path+".1", path+".2"); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
-		if err = os.Rename(logFile, logFile+".1"); err != nil {
+		if err = os.Rename(path, path+".1"); err != nil {
 			return nil, err
 		}
 	}
-	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, err
 	}
-	var out io.Writer = f
-	if term.IsTerminal(2) {
-		out = io.MultiWriter(f, os.Stderr)
+	fileLogger := log.New(f, "", log.LstdFlags)
+	a.fileLogger = fileLogger
+	if a.stderrIsTTY {
+		a.logger = log.New(io.MultiWriter(f, a.stderr), "", log.LstdFlags)
+	} else {
+		a.logger = fileLogger
 	}
-	log.SetOutput(out)
-	return f, nil
+	return func() error {
+		a.logger = nil
+		a.fileLogger = nil
+		return f.Close()
+	}, nil
 }

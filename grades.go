@@ -2,15 +2,17 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
-	"log"
 	"maps"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 )
+
+const maxBarkBodyBytes = 3200
 
 type grade struct {
 	Term, No, Name, Score, Credit, ID, Usual, Final string
@@ -90,25 +92,31 @@ func average(gs []grade) string {
 	return fmt.Sprintf("%.2f", total/credits)
 }
 
-var termPattern = regexp.MustCompile(`^(\d{4})-\d{4}-(\d+)`)
+var (
+	termPattern   = regexp.MustCompile(`^(\d{4})-\d{4}-(\d+)`)
+	gradeNumbers  = []rune("一二三四五六七")
+	semesterNames = map[string]string{"1": "第一学期", "2": "第二学期", "3": "小学期"}
+)
 
 func termName(term, user string) string {
 	m := termPattern.FindStringSubmatch(term)
-	if m == nil {
+	if m == nil || len(user) < 4 {
 		return term
 	}
-	entry, err := strconv.Atoi(user[:min(4, len(user))])
-	if err != nil || len(user) < 4 {
-		entry = 2024
+	entry, err := strconv.Atoi(user[:4])
+	if err != nil || entry < 1990 || entry > 2100 {
+		return term
 	}
 	year, _ := strconv.Atoi(m[1])
 	n := year - entry + 1
-	name := fmt.Sprintf("第%d学年", n)
-	if n >= 1 && n <= 7 {
-		name = "大" + string([]rune("一二三四五六七")[n-1])
+	if n < 1 {
+		return term
 	}
-	semester := map[string]string{"1": "第一学期", "2": "第二学期", "3": "小学期"}[m[2]]
-	return name + cmp.Or(semester, "第"+m[2]+"学期")
+	name := fmt.Sprintf("第%d学年", n)
+	if n <= len(gradeNumbers) {
+		name = "大" + string(gradeNumbers[n-1])
+	}
+	return name + cmp.Or(semesterNames[m[2]], "第"+m[2]+"学期")
 }
 
 func (g grade) format(user, previous string, updated bool) string {
@@ -133,18 +141,121 @@ func (g grade) format(user, previous string, updated bool) string {
 	return strings.Join(lines, "\n")
 }
 
-func (s *session) compare(c config, gs []grade, always bool, send func(string, string) bool) (string, error) {
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		return ellipsis[:maxBytes]
+	}
+	limit := maxBytes - len(ellipsis)
+	end := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		end = i
+	}
+	return s[:end] + ellipsis
+}
+
+func splitGradeMessages(added, changed []string, avg string, maxBytes int) []notification {
+	var sections []string
+	if len(added) > 0 {
+		sections = append(sections, fmt.Sprintf("🎓 新成绩 %d 门\n\n%s", len(added), strings.Join(added, "\n\n")))
+	}
+	if len(changed) > 0 {
+		sections = append(sections, fmt.Sprintf("🔄 成绩变更 %d 门\n\n%s", len(changed), strings.Join(changed, "\n\n")))
+	}
+	if avg != "" {
+		sections = append(sections, "📊 总加权平均分："+avg)
+	}
+	full := strings.Join(sections, "\n\n")
+	if len(full) <= maxBytes {
+		return []notification{{Title: "🎓 成绩提醒", Body: full}}
+	}
+
+	var chunks []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+	}
+	appendPiece := func(piece string) {
+		piece = truncateUTF8(piece, maxBytes)
+		if cur.Len() == 0 {
+			cur.WriteString(piece)
+			return
+		}
+		if cur.Len()+2+len(piece) <= maxBytes {
+			cur.WriteString("\n\n")
+			cur.WriteString(piece)
+			return
+		}
+		flush()
+		cur.WriteString(piece)
+	}
+	appendSection := func(header string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		appendPiece(header + "\n\n" + items[0])
+		cont := header + "（续）\n\n"
+		for _, item := range items[1:] {
+			item = truncateUTF8(item, maxBytes)
+			if cur.Len() > 0 && cur.Len()+2+len(item) <= maxBytes {
+				cur.WriteString("\n\n")
+				cur.WriteString(item)
+				continue
+			}
+			flush()
+			if len(cont)+len(item) <= maxBytes {
+				cur.WriteString(cont)
+				cur.WriteString(item)
+			} else {
+				cur.WriteString(item)
+			}
+		}
+	}
+
+	if len(added) > 0 {
+		appendSection(fmt.Sprintf("🎓 新成绩 %d 门", len(added)), added)
+	}
+	if len(changed) > 0 {
+		appendSection(fmt.Sprintf("🔄 成绩变更 %d 门", len(changed)), changed)
+	}
+	if avg != "" {
+		appendPiece("📊 总加权平均分：" + avg)
+	}
+	flush()
+
+	msgs := make([]notification, len(chunks))
+	for i, chunk := range chunks {
+		title := "🎓 成绩提醒"
+		if len(chunks) > 1 {
+			title = fmt.Sprintf("🎓 成绩提醒 (%d/%d)", i+1, len(chunks))
+		}
+		msgs[i] = notification{Title: title, Body: chunk}
+	}
+	return msgs
+}
+
+func (s *session) compare(ctx context.Context, c config, gs []grade, always bool, send func(context.Context, notification) error) (string, error) {
 	if len(gs) == 0 {
 		return "", errors.New("成绩接口返回空列表")
 	}
+	cachePath := s.app.path(cacheFile)
 	var old map[string]string
-	if err := readJSON(cacheFile, &old); err != nil {
+	if err := readJSON(cachePath, &old); err != nil {
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) && !os.IsNotExist(err) {
 			return "", err
 		}
 		if !os.IsNotExist(err) {
-			log.Print("成绩缓存损坏，将重新建立基线")
+			s.app.logf("成绩缓存损坏，将重新建立基线")
 		}
 		old = nil
 	}
@@ -158,7 +269,7 @@ func (s *session) compare(c config, gs []grade, always bool, send func(string, s
 		if old == nil || ok && score == g.Score {
 			continue
 		}
-		s.details(&g)
+		s.details(ctx, &g)
 		line := g.format(c.JWXT.Username, score, ok)
 		if ok {
 			changed = append(changed, line)
@@ -168,11 +279,11 @@ func (s *session) compare(c config, gs []grade, always bool, send func(string, s
 	}
 	if old == nil {
 		body := fmt.Sprintf("成绩监控已初始化，已缓存 %d 门课程。", len(gs))
-		if !send("Find-Score", body) {
-			return "", errors.New("Bark 初始化通知失败")
+		if err := send(ctx, notification{Title: "Find-Score", Body: body}); err != nil {
+			return "", fmt.Errorf("Bark 初始化通知失败: %w", err)
 		}
-		log.Print(body)
-		return "✅ " + body, saveJSON(cacheFile, next)
+		s.app.logf("%s", body)
+		return "✅ " + body, saveJSON(cachePath, next)
 	}
 	avg := average(gs)
 	if len(added)+len(changed) == 0 {
@@ -181,27 +292,23 @@ func (s *session) compare(c config, gs []grade, always bool, send func(string, s
 			suffix = "，总加权 " + avg
 		}
 		summary := fmt.Sprintf("✅ 查询完成，暂无新成绩（共 %d 门%s）", len(gs), suffix)
-		log.Print("没有成绩变化")
-		if always && !send("Find-Score 查询完成", summary) {
-			log.Print("回执通知发送失败")
-			summary += "（⚠️ Bark 推送失败）"
+		s.app.logf("没有成绩变化")
+		if always {
+			if err := send(ctx, notification{Title: "Find-Score 查询完成", Body: summary}); err != nil {
+				s.app.logf("回执通知发送失败: %v", err)
+				summary += "（⚠️ Bark 推送失败）"
+			}
 		}
 		return summary, nil
 	}
-	var sections []string
-	if len(added) > 0 {
-		sections = append(sections, fmt.Sprintf("🎓 新成绩 %d 门\n\n%s", len(added), strings.Join(added, "\n\n")))
+	msgs := splitGradeMessages(added, changed, avg, maxBarkBodyBytes)
+	bodies := make([]string, 0, len(msgs))
+	for _, msg := range msgs {
+		if err := send(ctx, msg); err != nil {
+			return "", fmt.Errorf("Bark 通知失败，缓存未更新，下次会重试: %w", err)
+		}
+		bodies = append(bodies, msg.Body)
 	}
-	if len(changed) > 0 {
-		sections = append(sections, fmt.Sprintf("🔄 成绩变更 %d 门\n\n%s", len(changed), strings.Join(changed, "\n\n")))
-	}
-	if avg != "" {
-		sections = append(sections, "📊 总加权平均分："+avg)
-	}
-	body := strings.Join(sections, "\n\n")
-	if !send("🎓 成绩提醒", body) {
-		return "", errors.New("Bark 通知失败，缓存未更新，下次会重试")
-	}
-	log.Printf("已发送 %d 条成绩变化", len(added)+len(changed))
-	return body, saveJSON(cacheFile, next)
+	s.app.logf("已发送 %d 条成绩变化（%d 条推送）", len(added)+len(changed), len(msgs))
+	return strings.Join(bodies, "\n\n"), saveJSON(cachePath, next)
 }
