@@ -173,8 +173,33 @@ func (a *app) serviceStatus(path string, def []byte, c config, configErr error, 
 	return nil
 }
 
-func bootstrapWithRetry(ctx context.Context, domain, target, path string) error {
-	if err := launch(ctx, "enable", target); err != nil {
+type launchControl struct {
+	run   func(context.Context, ...string) error
+	print func(context.Context, string) ([]byte, bool, error)
+}
+
+// bootout can finish asynchronously. A failed probe is not evidence that the
+// job disappeared, and must not allow the plist to be removed or replaced.
+func (ctl launchControl) waitUnloaded(ctx context.Context, target string) error {
+	for i := 0; i <= 10; i++ {
+		if i > 0 {
+			if err := sleepCtx(ctx, 200*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		_, loaded, err := ctl.print(ctx, target)
+		if err != nil {
+			return err
+		}
+		if !loaded {
+			return ctx.Err()
+		}
+	}
+	return errors.New("等待后台任务卸载超时，已保留任务定义")
+}
+
+func (ctl launchControl) bootstrap(ctx context.Context, domain, target, path string) error {
+	if err := ctl.run(ctx, "enable", target); err != nil {
 		return err
 	}
 	var bootErr error
@@ -184,7 +209,7 @@ func bootstrapWithRetry(ctx context.Context, domain, target, path string) error 
 				return err
 			}
 		}
-		if bootErr = launch(ctx, "bootstrap", domain, path); bootErr == nil {
+		if bootErr = ctl.run(ctx, "bootstrap", domain, path); bootErr == nil {
 			return nil
 		}
 	}
@@ -201,6 +226,13 @@ func (a *app) service(ctx context.Context, action string) error {
 	}
 	path := filepath.Join(home, "Library", "LaunchAgents", label+".plist")
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	return a.manageService(ctx, action, path, domain, launchControl{run: launch, print: launchPrint})
+}
+
+func (a *app) manageService(ctx context.Context, action, path, domain string, ctl launchControl) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	target := domain + "/" + label
 	c, configErr := a.loadConfig()
 	if configErr != nil && action != "stop" && action != "status" {
@@ -212,10 +244,10 @@ func (a *app) service(ctx context.Context, action string) error {
 	}
 	def := plist(a.exe, a.dir, interval)
 	if action == "render" {
-		_, err = a.stdout.Write(def)
+		_, err := a.stdout.Write(def)
 		return err
 	}
-	info, loaded, printErr := launchPrint(ctx, target)
+	info, loaded, printErr := ctl.print(ctx, target)
 	if printErr != nil {
 		return printErr
 	}
@@ -224,17 +256,23 @@ func (a *app) service(ctx context.Context, action string) error {
 	}
 	if action == "stop" {
 		if loaded {
-			if err = launch(ctx, "bootout", target); err != nil {
+			if err := ctl.run(ctx, "bootout", target); err != nil {
+				return err
+			}
+			if err := ctl.waitUnloaded(ctx, target); err != nil {
 				return err
 			}
 		}
-		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		fmt.Fprintln(a.stdout, "后台任务已停止")
 		return nil
 	}
-	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
 	oldDef, oldReadErr := os.ReadFile(path)
@@ -242,50 +280,65 @@ func (a *app) service(ctx context.Context, action string) error {
 	if oldReadErr != nil && !os.IsNotExist(oldReadErr) {
 		return oldReadErr
 	}
-	wasLoaded := loaded
+	// Check write and sync before interrupting the current job.
+	staged, err := stageFile(path, def)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(staged)
+	installed := false
 	restore := func(cause error) error {
-		restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if hadOld {
-			if writeErr := atomicWrite(path, oldDef); writeErr != nil {
-				return fmt.Errorf("%w（恢复旧定义文件失败: %v）", cause, writeErr)
+		if !hadOld {
+			if loaded {
+				return fmt.Errorf("%w（原定义文件缺失，无法自动恢复，请检查 find-score status）", cause)
 			}
-			if wasLoaded {
-				if bootErr := bootstrapWithRetry(restoreCtx, domain, target, path); bootErr != nil {
-					return fmt.Errorf("%w（已恢复旧定义文件，但重新加载旧任务失败: %v）", cause, bootErr)
+			if installed {
+				if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
+					return fmt.Errorf("%w（清理新定义文件失败: %v）", cause, removeErr)
 				}
-				return fmt.Errorf("%w（已恢复原后台任务）", cause)
 			}
+			return cause
+		}
+		if installed {
+			if err := atomicWrite(path, oldDef); err != nil {
+				return fmt.Errorf("%w（恢复旧定义文件失败: %v）", cause, err)
+			}
+		}
+		if !loaded {
 			return fmt.Errorf("%w（已恢复旧定义文件）", cause)
 		}
-		_ = os.Remove(path)
-		return cause
+		// Recovery must also work when the original operation was canceled.
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if !installed {
+			if _, still, err := ctl.print(restoreCtx, target); err == nil && still {
+				return fmt.Errorf("%w（原后台任务仍在加载列表中，请检查 find-score status）", cause)
+			}
+		}
+		if bootErr := ctl.bootstrap(restoreCtx, domain, target, path); bootErr != nil {
+			return fmt.Errorf("%w（已恢复旧定义文件，但重新加载旧任务失败: %v）", cause, bootErr)
+		}
+		return fmt.Errorf("%w（已恢复原后台任务）", cause)
 	}
-	if wasLoaded {
-		if err = launch(ctx, "bootout", target); err != nil {
+	if loaded {
+		if err := ctl.run(ctx, "bootout", target); err != nil {
+			if ctx.Err() != nil {
+				return restore(ctx.Err())
+			}
 			return err
 		}
-		// launchctl bootout can finish tearing down asynchronously; wait briefly before re-bootstrapping.
-		for range 10 {
-			_, still, checkErr := launchPrint(ctx, target)
-			if checkErr != nil {
-				if errors.Is(checkErr, context.Canceled) {
-					return restore(checkErr)
-				}
-				break
-			}
-			if !still {
-				break
-			}
-			if err = sleepCtx(ctx, 200*time.Millisecond); err != nil {
-				return restore(err)
-			}
+		if err := ctl.waitUnloaded(ctx, target); err != nil {
+			return restore(err)
 		}
 	}
-	if err = atomicWrite(path, def); err != nil {
+	if err := ctx.Err(); err != nil {
 		return restore(err)
 	}
-	if err = bootstrapWithRetry(ctx, domain, target, path); err != nil {
+	if err := os.Rename(staged, path); err != nil {
+		return restore(err)
+	}
+	installed = true
+	if err := ctl.bootstrap(ctx, domain, target, path); err != nil {
 		return restore(err)
 	}
 	fmt.Fprintln(a.stdout, "后台任务已加载:", path)

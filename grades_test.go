@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func TestChanges(t *testing.T) {
 		t.Fatal(body, err)
 	}
 	var old map[string]string
-	if err := readJSON(a.path(cacheFile), &old); err != nil || !maps.Equal(old, map[string]string{"2025-2026-2|CS": "55", "2025-2026-2|CS|b": "75"}) {
+	if err := readJSON(a.path(cacheFile), &old); err != nil || !maps.Equal(old, map[string]string{"2025-2026-2|CS|a": "55", "2025-2026-2|CS|b": "75"}) {
 		t.Fatal(old, err)
 	}
 	gs[0], gs[1] = gs[1], gs[0]
@@ -406,5 +407,171 @@ func TestLongCourseNamePreservesScoreAndChunkResume(t *testing.T) {
 	}
 	if _, err := os.Stat(a2.path(progressFile)); !os.IsNotExist(err) {
 		t.Fatalf("progress file not cleaned up: %v", err)
+	}
+}
+
+func TestGradeIdentityAcrossPolls(t *testing.T) {
+	t.Parallel()
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			a, _, _ := newTestApp(t)
+			if legacy {
+				if err := saveJSON(a.path(cacheFile), map[string]string{"T|CS": "55"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := a.newSession(nil)
+			poll := func(gs ...grade) string {
+				t.Helper()
+				body, err := s.compare(t.Context(), config{}, gs, false, func(context.Context, notification) error { return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				return body
+			}
+			one := grade{Term: "T", No: "CS", ID: "1", Name: "原考", Score: "55"}
+			two := grade{Term: "T", No: "CS", ID: "2", Name: "补考", Score: "55"}
+			if got := poll(one); legacy && !strings.Contains(got, "暂无新成绩") {
+				t.Fatal(got)
+			}
+			one.Score = "70"
+			got := poll(two, one)
+			if !strings.Contains(got, "原考\n学期：T\n总成绩：55 → 70") || !strings.Contains(got, "新成绩 1 门\n\n补考") {
+				t.Fatalf("mixed up two records: %s", got)
+			}
+			if got = poll(one); !strings.Contains(got, "暂无新成绩") {
+				t.Fatal(got)
+			}
+			if got = poll(grade{Term: "T", No: "CS", ID: "3", Name: "重修", Score: "70"}); !strings.Contains(got, "新成绩 1 门") {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestProgressDestinationAndOrder(t *testing.T) {
+	t.Parallel()
+	for _, changeDestination := range []bool{true, false} {
+		t.Run(fmt.Sprintf("new-destination=%t", changeDestination), func(t *testing.T) {
+			a, _, _ := newTestApp(t)
+			if err := saveJSON(a.path(cacheFile), map[string]string{"T|OLD": "90"}); err != nil {
+				t.Fatal(err)
+			}
+			var gs []grade
+			for i := range 45 {
+				gs = append(gs, grade{Term: "2025-2026-1", Name: fmt.Sprintf("高等数学与实验课程%02d", i), No: fmt.Sprint(i), Score: "80", Credit: "2"})
+			}
+			c := config{Bark: barkConfig{Server: "https://notify.test", Key: "first"}}
+			s := a.newSession(nil)
+			calls := 0
+			send := func(_ context.Context, n notification) error {
+				calls++
+				if calls == 2 {
+					return errors.New("offline")
+				}
+				return nil
+			}
+			if _, err := s.compare(t.Context(), c, gs, false, send); err == nil || calls != 2 {
+				t.Fatal(err, calls)
+			}
+			if changeDestination {
+				c.Bark.Key = "second"
+			} else {
+				slices.Reverse(gs)
+			}
+			_, err := s.compare(t.Context(), c, gs, false, send)
+			want := 3
+			if changeDestination {
+				want = 4
+			}
+			if err != nil || calls != want {
+				t.Fatalf("got %d sends, want %d: %v", calls, want, err)
+			}
+		})
+	}
+}
+
+func TestNotificationCancellation(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"receipt", "recovery", "heartbeat"} {
+		t.Run(phase, func(t *testing.T) {
+			a, stdout, stderr := newTestApp(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c := config{Interval: 20, Threshold: 2, Cooldown: 6, Bark: barkConfig{Key: "DUMMY_TOKEN", Server: "https://push.test"}}
+			if phase == "heartbeat" {
+				c.Heartbeat = "https://heartbeat.test/ping?token=DUMMY_TOKEN"
+			}
+			st := status{State: "HEALTHY", LastSuccess: "2000-01-01 00:00:00"}
+			if phase == "recovery" {
+				st.State = "UNHEALTHY"
+				st.Notified = 1
+			}
+			for name, v := range map[string]any{statusFile: st, cookieFile: map[string]string{"_WEU": "fake"}, cacheFile: map[string]string{"T|CS": "90"}} {
+				if err := saveJSON(a.path(name), v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a.schoolClient = func(cs []cookie) *session {
+				return &session{app: a, Client: &http.Client{Jar: newJar(cs), Transport: transport(func(r *http.Request) (*http.Response, error) {
+					return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"KCH":"CS","XSZCJ":"90","XNXQDM":"T"}]}}}`), nil
+				})}}
+			}
+			a.notifyClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+				cancel()
+				return nil, context.Canceled
+			})}
+			err := a.check(ctx, c, true, phase == "receipt")
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("swallowed cancellation: %v", err)
+			}
+			log, readErr := os.ReadFile(a.path(logFile))
+			if readErr != nil || strings.Contains(fmt.Sprint(err, stdout, stderr, string(log)), "DUMMY_TOKEN") {
+				t.Fatal("missing or unsafe log", readErr)
+			}
+			got, err := a.loadStatus()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if phase != "heartbeat" && got != st {
+				t.Errorf("overwrote status on cancellation: %+v", got)
+			}
+			if phase == "heartbeat" && got.State != "HEALTHY" {
+				t.Fatal("heartbeat undid completed query")
+			}
+		})
+	}
+}
+
+func TestSameCourseWithoutWID(t *testing.T) {
+	t.Parallel()
+	a, _, _ := newTestApp(t)
+	s := a.newSession(nil)
+	poll := func(scores ...string) string {
+		t.Helper()
+		var gs []grade
+		for _, score := range scores {
+			gs = append(gs, grade{Term: "T", No: "CS", Score: score})
+		}
+		body, err := s.compare(t.Context(), config{}, gs, false, func(context.Context, notification) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	poll("55", "75", "75")
+	for _, scores := range [][]string{{"75", "55", "75.0"}, {"75"}, {"55", "75", "75"}} {
+		if got := poll(scores...); !strings.Contains(got, "暂无新成绩") {
+			t.Errorf("spurious change for %v: %s", scores, got)
+		}
+	}
+	if got := poll("75", "60", "75"); !strings.Contains(got, "55 → 60") || !strings.Contains(got, "成绩变更 1 门") {
+		t.Error(got)
+	}
+	if got := poll("88", "60", "75", "75"); !strings.Contains(got, "新成绩 1 门") {
+		t.Error(got)
+	}
+	if got := poll("60", "75", "75", "88"); !strings.Contains(got, "暂无新成绩") {
+		t.Error(got)
 	}
 }

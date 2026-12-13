@@ -109,7 +109,12 @@ func (st status) health(interval int, now time.Time) (string, bool) {
 
 func (a *app) printHealthFor(interval int, username string) (bool, error) {
 	if want := accountID(username); want != "" {
-		if owner := a.currentAccountOwner(); owner != "" && owner != want {
+		owner, err := a.currentAccountOwner()
+		if err != nil {
+			fmt.Fprintln(a.stdout, "健康状态: 🔴 INVALID", err)
+			return false, err
+		}
+		if owner != "" && owner != want {
 			fmt.Fprintln(a.stdout, "健康状态: 🟡 账号已变更，等待首次查询")
 			return false, nil
 		}
@@ -208,14 +213,9 @@ func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 		return err
 	}
 	defer closeLog()
-	if switched, switchErr := a.switchAccount(c.JWXT.Username); switchErr != nil {
-		return switchErr
-	} else if switched {
-		a.logf("检测到学号变更，已隔离原账号数据")
-	} else if acc := accountID(c.JWXT.Username); acc != "" && a.currentAccountOwner() == "" {
-		if ownerErr := a.setAccountOwner(acc); ownerErr != nil {
-			a.logError(ownerErr)
-		}
+	if err := a.switchAccount(ctx, c.JWXT.Username, true); err != nil {
+		a.logError(err)
+		return err
 	}
 	st, err := a.loadStatusForCheck()
 	if err != nil {
@@ -228,22 +228,22 @@ func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 	}
 	gs, err := s.fetch(ctx, c)
 	var summary string
-	if err == nil {
+	if err == nil && ctx.Err() == nil {
 		summary, err = s.compare(ctx, c, gs, always, send)
 	}
-	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		a.logf("收到中断信号，已取消本次查询")
-		return context.Canceled
+		return ctx.Err()
 	}
 	if err != nil {
 		a.logError(err)
 	}
 	st.update(ctx, c, err, time.Now(), send, a.logf)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if acc := accountID(c.JWXT.Username); acc != "" {
 		st.Account = acc
-		if ownerErr := a.setAccountOwner(acc); ownerErr != nil {
-			a.logError(ownerErr)
-		}
 	}
 	if saveErr := saveJSON(a.path(statusFile), st); saveErr != nil {
 		a.logError(saveErr)
@@ -256,6 +256,8 @@ func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 		u, _ := url.Parse(c.Heartbeat)
 		if hbErr := a.deliver(ctx, c.Heartbeat, nil); hbErr == nil {
 			a.logf("已发送外部心跳 (%s)", u.Hostname())
+		} else if ctx.Err() != nil {
+			return ctx.Err()
 		} else {
 			a.logf("外部心跳发送失败 (%s): %v", u.Hostname(), hbErr)
 		}

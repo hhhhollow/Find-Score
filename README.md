@@ -43,7 +43,7 @@ chmod 600 config.json
 ./find-score status
 ```
 
-首次查询成功会发送初始化通知并保存成绩基线。以后只通知新增或变更的成绩。初始化或成绩推送失败时，程序保留原缓存，下次重试。
+首次查询成功会发送初始化通知并保存成绩基线。以后只通知新增或变更的成绩。初始化或成绩推送失败时，程序保留原缓存，下次重试。多批推送会在 `.push_progress.json` 中保存已确认的进度。内容及接收端相同时从未确认的批次继续。更换 Bark 服务地址或 key 后会向新接收端发送完整批次。若服务端已发送但本机没收到确认，重试时仍可能收到重复通知。
 
 ### 从 2.x 升级
 
@@ -51,6 +51,8 @@ chmod 600 config.json
 2. 将新版 `find-score` 放入原目录。保留原来的配置、Cookie、成绩缓存和健康记录。
 3. 执行 `./find-score config` 和 `./find-score check --manual`。确认结果后按需执行 `./find-score start`，用新的可执行文件路径注册任务。
 4. SSH 或快捷指令直接调用可执行文件的绝对路径，例如 `/path/to/find-score check --manual`。移除旧命令前缀。
+
+旧成绩或健康记录没有学号标记时，程序会先用原会话核对教务接口返回的学号。核对一致后沿用旧基线。若会话已过期、学号不一致或接口未提供学号，原文件会保留在 `.accounts/unassigned/`，当前账号重新登录并建立基线。仅有 Cookie、没有任何历史记录的目录按首次配置处理。导入前请确认浏览器登录的是配置中的账号。
 
 ## 常用命令
 
@@ -89,7 +91,9 @@ find-score check --manual
 - 可选的 `heartbeat_url` 必须为 HTTPS 地址，允许查询参数。每次成功查询后发送一次 GET 心跳。心跳失败记入日志。
 - `cookies.json` 保存登录会话。过期后优先用 TGC 续期，再尝试 SM2 密码登录。若需人工验证，在浏览器登录后通过 `pbpaste | ./find-score cookie -i` 导入 Cookie。支持请求头字符串、JSON 对象和数组。请勿将 Cookie 放在命令行参数中。
 - 会话请求限定为学校域名下的 HTTPS 地址。缺少中间证书时，程序可通过 AIA 补全证书链，并将经过验证的中间证书缓存到 `ca_intermediates.pem`。信任根来自系统。
-- `grades_cache.json` 保存成绩快照，`status.json` 记录健康状态和告警时间。切换 `jwxt.username` 时程序会自动按学号隔离会话、成绩基线和健康记录（归档于 `.accounts/`）。`.grade_monitor.lock` 用于串行执行查询和 Cookie 修改。日志保存在 `grade_monitor.log` 和 `launchd.stderr.log`。
+- `grades_cache.json` 保存成绩快照。同一学期同一课程有多条成绩时优先按教务记录标识 WID 区分。旧缓存会在查询时自动升级。缺少 WID 时优先匹配分数相同的记录，若多条记录同时改分，无法准确判断每条记录的原分数。
+- `status.json` 记录健康状态和告警时间。切换 `jwxt.username` 时，原账号的会话、成绩基线、推送进度和健康记录会归档至 `.accounts/`，切回后自动恢复。请将该目录和运行数据一起备份。归属标记冲突或同一文件有两份时，程序会停止切换并保留文件。
+- `.grade_monitor.lock` 用于串行执行查询和 Cookie 修改。日志保存在 `grade_monitor.log` 和 `launchd.stderr.log`。
 - 本地配置包含明文凭据，请仅允许本人读取。新建的运行数据文件使用 `0600` 权限。请勿上传整个运行目录。
 
 ## 开发和发布

@@ -11,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,6 +25,7 @@ import (
 const (
 	maxCookieInputBytes = 1 << 20
 	ssoDomain           = ".sso.bistu.edu.cn"
+	maxCookieUnix       = 253402300799 // Last second representable in RFC3339.
 )
 
 func defaultCookieDomain(name string) string {
@@ -66,6 +68,42 @@ func (c cookie) expired(now time.Time) bool {
 
 var errCookie = errors.New("无效 Cookie，请检查名称、值及 bistu.edu.cn 域名")
 
+// Browser exports use Unix seconds, sometimes fractional. Our saved sessions
+// use RFC3339Nano. A malformed timestamp must not become a permanent cookie.
+func cookieExpiration(obj map[string]json.RawMessage) (string, error) {
+	raw := obj["expirationDate"]
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = obj["expires"]
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	s := string(raw)
+	if raw[0] == '"' {
+		if json.Unmarshal(raw, &s) != nil {
+			return "", errCookie
+		}
+		if s == "" {
+			return "", nil
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.UTC().Format(time.RFC3339Nano), nil
+		}
+		if t, err := http.ParseTime(s); err == nil {
+			return t.UTC().Format(time.RFC3339Nano), nil
+		}
+	}
+	n, ok := number(s)
+	if ok && n == -1 { // Session cookie in browser exports.
+		return "", nil
+	}
+	if !ok || n < 0 || n >= maxCookieUnix+1 {
+		return "", errCookie
+	}
+	secs := int64(n)
+	return time.Unix(secs, int64((n-float64(secs))*1e9)).UTC().Format(time.RFC3339Nano), nil
+}
+
 func parseCookies(raw string, importing bool) ([]cookie, error) {
 	raw = strings.TrimSpace(raw)
 	var entries []cookie
@@ -96,14 +134,12 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 			if !hasDomain {
 				fields["domain"] = defaultCookieDomain(fields["name"])
 			}
-			exp := ""
-			if rawExp, ok := obj["expires"]; ok {
-				var s string
-				if json.Unmarshal(rawExp, &s) == nil {
-					if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-						exp = t.UTC().Format(time.RFC3339Nano)
-					}
+			exp, err := cookieExpiration(obj)
+			if err != nil {
+				if importing {
+					return nil, err
 				}
+				continue
 			}
 			entries = append(entries, cookie{
 				Name:    fields["name"],
@@ -212,7 +248,11 @@ func (j *jar) Cookies(u *url.URL) []*http.Cookie {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.inner.Cookies(u)
+	cs := j.inner.Cookies(u)
+	if !strings.EqualFold(u.Hostname(), strings.TrimPrefix(ssoDomain, ".")) {
+		cs = slices.DeleteFunc(cs, func(c *http.Cookie) bool { return c.Name == "TGC" })
+	}
+	return cs
 }
 
 func (j *jar) SetCookies(u *url.URL, cs []*http.Cookie) {
@@ -250,8 +290,14 @@ func (j *jar) SetCookies(u *url.URL, cs []*http.Cookie) {
 		if cc.Valid() != nil {
 			continue
 		}
-		j.inner.SetCookies(u, []*http.Cookie{&cc})
 		now := time.Now()
+		if cc.MaxAge > 0 {
+			// Use the same absolute deadline in the HTTP jar and on disk.
+			seconds := min(int64(cc.MaxAge), maxCookieUnix-now.Unix())
+			cc.Expires = time.Unix(now.Unix()+seconds, int64(now.Nanosecond())).UTC()
+			cc.MaxAge = 0
+		}
+		j.inner.SetCookies(u, []*http.Cookie{&cc})
 		idx := slices.IndexFunc(j.entries, func(v cookie) bool {
 			return v.Name == cc.Name && strings.TrimPrefix(v.Domain, ".") == d && v.Path == path
 		})
@@ -263,9 +309,7 @@ func (j *jar) SetCookies(u *url.URL, cs []*http.Cookie) {
 			continue
 		}
 		exp := ""
-		if cc.MaxAge > 0 {
-			exp = now.Add(time.Duration(cc.MaxAge) * time.Second).UTC().Format(time.RFC3339Nano)
-		} else if !cc.Expires.IsZero() {
+		if !cc.Expires.IsZero() {
 			exp = cc.Expires.UTC().Format(time.RFC3339Nano)
 		}
 		next := cookie{Name: cc.Name, Value: cc.Value, Domain: storedDomain, Path: path, Secure: true, Expires: exp}
@@ -446,15 +490,35 @@ func readStreamWithContext(ctx context.Context, r io.Reader, limit int) ([]byte,
 	}
 }
 
+func (a *app) cookieAccount() (string, string, error) {
+	user, err := a.configuredUsername()
+	if err != nil {
+		return "", "", fmt.Errorf("配置文件无效，无法确认当前学号归属: %w", err)
+	}
+	owner, err := a.currentAccountOwner()
+	if err != nil {
+		return "", "", err
+	}
+	if owner != "" && user == "" {
+		return "", "", errors.New("请先配置 jwxt.username，避免操作其他账号的会话")
+	}
+	return user, owner, nil
+}
+
 func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 	path := a.path(cookieFile)
 	if !importing && !clear {
+		user, owner, err := a.cookieAccount()
+		if err != nil {
+			return err
+		}
 		readPath := path
-		if user, userErr := a.configuredUsername(); userErr == nil && user != "" {
-			want := accountID(user)
-			if owner := a.currentAccountOwner(); owner != "" && owner != want {
-				readPath = a.path(accountsDir + "/" + want + "/" + cookieFile)
+		if want := accountID(user); owner != "" && owner != want {
+			dir := filepath.Join(a.path(accountsDir), want)
+			if err := checkAccountDir(dir); err != nil {
+				return err
 			}
+			readPath = filepath.Join(dir, cookieFile)
 		}
 		raw, err := os.ReadFile(readPath)
 		if os.IsNotExist(err) {
@@ -506,17 +570,15 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 		return err
 	}
 	defer f.Close()
-	user, userErr := a.configuredUsername()
-	if userErr != nil && a.currentAccountOwner() != "" {
-		return fmt.Errorf("配置文件无效，无法确认当前学号归属: %w", userErr)
+	user, owner, err := a.cookieAccount()
+	if err != nil {
+		return err
 	}
 	if clear {
-		if user != "" {
-			if _, switchErr := a.switchAccount(user); switchErr != nil {
-				return switchErr
-			}
-			if a.currentAccountOwner() == "" {
-				_ = a.setAccountOwner(accountID(user))
+		// Clearing an unmarked legacy cookie does not establish who owns the cache.
+		if owner != "" {
+			if err := a.switchAccount(ctx, user, false); err != nil {
+				return err
 			}
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -535,14 +597,12 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 		return fmt.Errorf("Cookie 校验失败，未覆盖本地文件: %w", err)
 	}
 	saved := s.jar().snapshot()
-	if len(saved) == 0 {
-		return errors.New("Cookie 校验失败，未保留有效会话，未覆盖本地文件")
+	list, _ := url.Parse(listURL)
+	if !slices.ContainsFunc(s.jar().Cookies(list), func(c *http.Cookie) bool { return c.Value != "" }) {
+		return errors.New("Cookie 校验失败，未保留有效教务会话，未覆盖本地文件")
 	}
-	if user != "" {
-		if _, switchErr := a.switchAccount(user); switchErr != nil {
-			return switchErr
-		}
-		_ = a.setAccountOwner(accountID(user))
+	if err := a.switchAccount(ctx, user, false); err != nil {
+		return err
 	}
 	if err = saveJSON(path, saved); err == nil {
 		fmt.Fprintf(a.stdout, "已验证并保存 %d 个 Cookie\n", len(saved))

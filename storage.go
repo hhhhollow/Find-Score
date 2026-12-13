@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,79 +29,6 @@ const (
 	logFile      = "grade_monitor.log"
 	lockFile     = ".grade_monitor.lock"
 )
-
-var accountFiles = []string{cookieFile, cacheFile, statusFile, progressFile}
-
-func accountID(username string) string {
-	u := strings.TrimSpace(username)
-	if u == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte("find-score:account:" + u))
-	return hex.EncodeToString(sum[:16])
-}
-
-func (a *app) currentAccountOwner() string {
-	if data, err := os.ReadFile(filepath.Join(a.path(accountsDir), ".current")); err == nil {
-		if id := strings.TrimSpace(string(data)); id != "" {
-			return id
-		}
-	}
-	if st, exists, err := a.readStatus(); err == nil && exists && st.Account != "" {
-		return st.Account
-	}
-	return ""
-}
-
-func (a *app) setAccountOwner(id string) error {
-	if id == "" {
-		return nil
-	}
-	dir := a.path(accountsDir)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	return atomicWrite(filepath.Join(dir, ".current"), []byte(id+"\n"))
-}
-
-func (a *app) switchAccount(username string) (bool, error) {
-	want := accountID(username)
-	if want == "" {
-		return false, nil
-	}
-	owner := a.currentAccountOwner()
-	if owner == "" || owner == want {
-		return false, nil
-	}
-	archiveDir := filepath.Join(a.path(accountsDir), owner)
-	if err := os.MkdirAll(archiveDir, 0700); err != nil {
-		return false, err
-	}
-	for _, name := range accountFiles {
-		src := a.path(name)
-		dst := filepath.Join(archiveDir, name)
-		if info, err := os.Stat(src); err == nil && !info.IsDir() {
-			if err := os.Rename(src, dst); err != nil {
-				return false, err
-			}
-		} else if os.IsNotExist(err) {
-			_ = os.Remove(dst)
-		}
-	}
-	targetDir := filepath.Join(a.path(accountsDir), want)
-	for _, name := range accountFiles {
-		src := filepath.Join(targetDir, name)
-		if info, err := os.Stat(src); err == nil && !info.IsDir() {
-			if err := os.Rename(src, a.path(name)); err != nil {
-				return false, err
-			}
-		}
-	}
-	if err := a.setAccountOwner(want); err != nil {
-		return false, err
-	}
-	return true, nil
-}
 
 type app struct {
 	dir          string
@@ -210,26 +135,39 @@ func saveJSON(path string, v any) error {
 	return atomicWrite(path, data)
 }
 
-func atomicWrite(path string, data []byte) error {
+// Stage in the destination directory so the final rename is atomic. The
+// caller owns the returned temporary file until it is installed or removed.
+func stageFile(path string, data []byte) (string, error) {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer os.Remove(f.Name())
 	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
 	}
-	closeErr := f.Close()
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+func atomicWrite(path string, data []byte) error {
+	tmp, err := stageFile(path, data)
 	if err != nil {
 		return err
 	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
+	defer os.Remove(tmp)
+	return os.Rename(tmp, path)
 }
 
 func (a *app) lock(ctx context.Context, wait time.Duration) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(a.path(lockFile), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err

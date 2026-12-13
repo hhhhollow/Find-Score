@@ -207,7 +207,7 @@ func TestRetryDoesNotDuplicateCookiesAndSafeErrors(t *testing.T) {
 
 func TestLogin(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"password", "renew", "fallback", "captcha", "mfa", "rejected", "foreign", "wronghost", "noinfo", "noflow", "badkey", "badcontext", "no-retry", "redirect"} {
+	for _, mode := range []string{"password", "renew", "fallback", "captcha", "mfa", "rejected", "foreign", "wronghost", "noinfo", "noflow", "badkey", "badcontext", "no-retry", "redirect", "mismatched-user", "invalid-list"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			a, _, _ := newTestApp(t)
@@ -220,6 +220,9 @@ func TestLogin(t *testing.T) {
 					{Name: "TGC", Value: "a", Domain: ".sso.bistu.edu.cn", Path: "/", Secure: true},
 					{Name: "TGC", Value: "b", Domain: "sso.bistu.edu.cn", Path: "/", Secure: true},
 				})
+				if err := s.saveCookies(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			submissions := 0
 			s.Transport = transport(func(r *http.Request) (*http.Response, error) {
@@ -233,6 +236,18 @@ func TestLogin(t *testing.T) {
 					return resp, nil
 				}
 				switch r.URL.Path {
+				case "/jwapp/sys/cjzhcxapp/modules/wdcj/cxwdcj.do":
+					if ck, err := r.Cookie("_WEU"); err != nil || ck.Value != "token" {
+						return reply(401, "")
+					}
+					if mode == "invalid-list" {
+						return reply(200, `{"code":"0"}`)
+					}
+					xh := "test"
+					if mode == "mismatched-user" {
+						xh = "different"
+					}
+					return reply(200, fmt.Sprintf(`{"code":"0","datas":{"cxwdcj":{"rows":[{"XH":%q,"KCH":"A","XSZCJ":"90"}]}}}`, xh))
 				case "/login":
 					if _, err := r.Cookie("TGC"); err == nil {
 						if mode == "renew" {
@@ -296,7 +311,7 @@ func TestLogin(t *testing.T) {
 				t.Fatalf("unknown request %s", r.URL.Path)
 				return nil, nil
 			})
-			err := s.login(context.Background(), c)
+			gs, err := s.fetch(t.Context(), c)
 			if submissions > 1 || mode == "renew" && submissions > 0 {
 				t.Fatal("unsafe submission count")
 			}
@@ -306,8 +321,8 @@ func TestLogin(t *testing.T) {
 				}
 			}
 			if slices.Contains([]string{"password", "renew", "fallback"}, mode) {
-				if err != nil {
-					t.Fatal(err)
+				if err != nil || len(gs) != 1 || gs[0].Score != "90" {
+					t.Fatal("valid session failed to fetch grades", err)
 				}
 				var cs []cookie
 				if err = readJSON(a.path(cookieFile), &cs); err != nil || newJar(cs).value("_WEU") != "token" {
@@ -620,5 +635,74 @@ func TestSessionHardeningRegressions(t *testing.T) {
 	})
 	if _, err := s3.fetch(context.Background(), config{JWXT: jwxtConfig{Username: "u", Password: "p"}}); err == nil || renewals != 1 || freshLogins != 1 {
 		t.Fatalf("expected single renewal + fallback password login, got err=%v renewals=%d freshLogins=%d", err, renewals, freshLogins)
+	}
+}
+
+func TestBrowserCookieExpiration(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"expires", "expirationDate"} {
+		for _, exp := range []string{"12345678.25", `"12345678.25"`, `"invalid-date"`} {
+			raw := fmt.Sprintf(`[{"name":"sid","value":"test",%q:%s}]`, field, exp)
+			if _, err := parseCookies(raw, true); err == nil {
+				t.Errorf("accepted expired/invalid %s=%s", field, exp)
+			}
+		}
+		ts := time.Now().Add(time.Hour).Unix()
+		raw := fmt.Sprintf(`[{"name":"sid","value":"test",%q:%d.25}]`, field, ts)
+		cs, err := parseCookies(raw, true)
+		if err != nil || len(cs) != 1 {
+			t.Fatal(err)
+		}
+		got, ok := cs[0].expiry()
+		if !ok || !got.Equal(time.Unix(ts, 250000000)) {
+			t.Errorf("did not preserve %s expiry: %v", field, got)
+		}
+	}
+	cs, err := parseCookies(`[{"name":"sid","value":"test","expires":-1}]`, true)
+	if err != nil || len(cs) != 1 || cs[0].Expires != "" {
+		t.Errorf("browser session cookie not preserved: %v", err)
+	}
+}
+
+func TestImportRequiresUsableSession(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ input, reply, remove string }{
+		{"_WEU=new", `{"code":"0"}`, ""},
+		{"_WEU=new", `{"code":"0","datas":{"cxwdcj":{"rows":[null]}}}`, ""},
+		{"_WEU=new; TGC=only", `{"code":"0","datas":{"cxwdcj":{"rows":[]}}}`, "_WEU=; Path=/; Max-Age=0"},
+		{"_WEU=new; TGC=only", `{"code":"0","datas":{"cxwdcj":{"rows":[]}}}`, "_WEU=; Path=/"},
+	} {
+		a, _, _ := newTestApp(t)
+		const old = `{"_WEU":"old"}`
+		if err := atomicWrite(a.path(cookieFile), []byte(old)); err != nil {
+			t.Fatal(err)
+		}
+		a.stdin = strings.NewReader(test.input)
+		a.schoolClient = func(cs []cookie) *session {
+			return &session{app: a, Client: &http.Client{Jar: newJar(cs), Transport: transport(func(r *http.Request) (*http.Response, error) {
+				res := response(r, 200, test.reply)
+				if test.remove != "" {
+					res.Header.Set("Set-Cookie", test.remove)
+				}
+				return res, nil
+			})}}
+		}
+		if err := a.run(t.Context(), []string{"cookie", "-i"}); err == nil {
+			t.Error("accepted unusable session")
+		}
+		if data, err := os.ReadFile(a.path(cookieFile)); err != nil || string(data) != old {
+			t.Errorf("import modified the original session: %v", err)
+		}
+	}
+}
+
+func TestTGCOnlySentToSSO(t *testing.T) {
+	t.Parallel()
+	j := newJar([]cookie{{Name: "TGC", Value: "ticket", Path: "/", Domain: ".bistu.edu.cn", Secure: true}})
+	for _, raw := range []string{listURL, loginURL} {
+		u, _ := url.Parse(raw)
+		if got := len(j.Cookies(u)); (got == 1) != (raw == loginURL) {
+			t.Errorf("unexpected TGC scope at %s", u.Hostname())
+		}
 	}
 }

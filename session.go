@@ -132,6 +132,9 @@ func (s *session) request(ctx context.Context, raw string, body []byte, follow b
 		var resp *http.Response
 		var data []byte
 		for n := 0; n < attempts; n++ {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
 			if n > 0 {
 				if sleepErr := sleepCtx(ctx, time.Second); sleepErr != nil {
 					return nil, nil, sleepErr
@@ -155,6 +158,9 @@ func (s *session) request(ctx context.Context, raw string, body []byte, follow b
 			if err == nil {
 				data, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20+1))
 				resp.Body.Close()
+				if ctx.Err() != nil {
+					return nil, nil, ctx.Err()
+				}
 				if len(data) > 8<<20 {
 					return nil, nil, errors.New("教务系统响应过大")
 				}
@@ -352,20 +358,6 @@ func (s *session) passwordLogin(ctx context.Context, c config) error {
 	return s.consume(ctx, reply.Data.Service)
 }
 
-func (s *session) login(ctx context.Context, c config) error {
-	renewed, err := s.renew(ctx)
-	if err != nil {
-		return err
-	}
-	if renewed {
-		return s.saveCookies()
-	}
-	if err = s.passwordLogin(ctx, c); err != nil {
-		return err
-	}
-	return s.saveCookies()
-}
-
 type row map[string]any
 type apiReply struct {
 	Code  string
@@ -423,10 +415,6 @@ func text(v any) string {
 		return s
 	}
 	return fmt.Sprint(v)
-}
-
-func parsePageRows(p apiReply) ([]grade, error) {
-	return parsePageRowsForUser(p, "")
 }
 
 func parsePageRowsForUser(p apiReply, expectedUser string) ([]grade, error) {
@@ -514,8 +502,8 @@ func (s *session) details(ctx context.Context, g *grade) error {
 	}
 	p, err := s.query(ctx, appURL+"/api/wdcj/details.do", url.Values{"WID": {g.ID}})
 	if err != nil {
-		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
-			return err
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		s.app.logf("获取课程「%s」明细失败: %v", g.Name, err)
 		return nil

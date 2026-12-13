@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -33,84 +34,116 @@ func scoresEqual(a, b string) bool {
 	return oka && okb && na == nb
 }
 
+func (g grade) baseKey() string {
+	return strings.TrimSpace(g.Term) + "|" + cmp.Or(strings.TrimSpace(g.No), strings.TrimSpace(g.ID), strings.TrimSpace(g.Name))
+}
+
+// Without an attempt ID, rows with equal scores are indistinguishable.
+// Reserve those matches first, then assign remaining slots deterministically.
+func matchUnidentified(gs []grade, group []int, old map[string]string, slots []string, result []string) {
+	slices.Sort(slots)
+	scoreKey := func(score string) string {
+		if n, ok := number(score); ok {
+			return strconv.FormatFloat(n, 'g', -1, 64)
+		}
+		return score
+	}
+	byScore := make(map[string][]string)
+	for _, k := range slots {
+		score := scoreKey(old[k])
+		byScore[score] = append(byScore[score], k)
+	}
+	var unmatched []int
+	used := make(map[string]bool)
+	for _, i := range group {
+		score := scoreKey(gs[i].Score)
+		if matches := byScore[score]; len(matches) > 0 {
+			result[i] = matches[0]
+			used[matches[0]] = true
+			byScore[score] = matches[1:]
+		} else {
+			unmatched = append(unmatched, i)
+		}
+	}
+	for _, k := range slots {
+		if len(unmatched) > 0 && !used[k] {
+			result[unmatched[0]] = k
+			unmatched = unmatched[1:]
+		}
+	}
+}
+
+// A WID identifies an attempt even if it is currently the only one. Older
+// snapshots used the bare term/course key for the first attempt. Match that
+// key at most once, after reserving all known WIDs.
 func keys(gs []grade, old map[string]string) []string {
 	groups := map[string][]int{}
 	var order []string
 	for i, g := range gs {
-		key := strings.TrimSpace(g.Term) + "|" + cmp.Or(strings.TrimSpace(g.No), strings.TrimSpace(g.ID), strings.TrimSpace(g.Name))
-		if groups[key] == nil {
-			order = append(order, key)
+		base := g.baseKey()
+		if groups[base] == nil {
+			order = append(order, base)
 		}
-		groups[key] = append(groups[key], i)
+		groups[base] = append(groups[base], i)
+	}
+	numbered := map[string][]string{}
+	for k := range old {
+		if i := strings.LastIndexByte(k, '#'); i >= 0 && groups[k[:i]] != nil && groups[k] == nil {
+			if n, err := strconv.Atoi(k[i+1:]); err == nil && n > 0 {
+				numbered[k[:i]] = append(numbered[k[:i]], k)
+			}
+		}
 	}
 	result := make([]string, len(gs))
 	used := map[string]bool{}
 	for _, base := range order {
 		group := groups[base]
-		candidates := make([]string, len(group))
-		var unmatched []int
-		for pos, i := range group {
-			id := strings.TrimSpace(gs[i].ID)
-			if id != "" {
-				if _, known := old[base+"|"+id]; known {
-					candidates[pos] = base + "|" + id
-					continue
+		legacyScore, hasLegacy := old[base]
+		if slots := numbered[base]; len(slots) > 0 && !slices.ContainsFunc(group, func(i int) bool { return strings.TrimSpace(gs[i].ID) != "" }) {
+			if hasLegacy {
+				slots = append(slots, base)
+			}
+			matchUnidentified(gs, group, old, slots, result)
+			for _, i := range group {
+				if result[i] != "" {
+					used[result[i]] = true
 				}
 			}
-			unmatched = append(unmatched, pos)
 		}
-		if len(group) == 1 && len(unmatched) == 1 {
-			pos := unmatched[0]
-			id := strings.TrimSpace(gs[group[pos]].ID)
-			_, hasBase := old[base]
-			hasSuffixed := false
-			if !hasBase && id != "" {
-				prefix := base + "|"
-				for k := range old {
-					if strings.HasPrefix(k, prefix) {
-						hasSuffixed = true
+		legacy, nextNumber := -1, 1
+		for _, i := range group {
+			if result[i] != "" {
+				continue
+			}
+			g := gs[i]
+			id := strings.TrimSpace(g.ID)
+			k := base
+			if id != "" && (strings.TrimSpace(g.No) != "" || len(group) > 1) {
+				k += "|" + id
+			} else if len(group) > 1 {
+				for {
+					k = base + "#" + strconv.Itoa(nextNumber)
+					nextNumber++
+					if !used[k] && groups[k] == nil {
 						break
 					}
 				}
 			}
-			if !hasBase && hasSuffixed && id != "" {
-				candidates[pos] = base + "|" + id
-			} else {
-				candidates[pos] = base
-			}
-		} else if len(unmatched) > 0 {
-			legacyPos := -1
-			if score, ok := old[base]; ok {
-				for _, pos := range unmatched {
-					if scoresEqual(gs[group[pos]].Score, score) {
-						legacyPos = pos
-						break
-					}
-				}
-				if legacyPos < 0 {
-					legacyPos = unmatched[0]
-				}
-			}
-			for _, pos := range unmatched {
-				if pos == legacyPos {
-					candidates[pos] = base
-					continue
-				}
-				if id := strings.TrimSpace(gs[group[pos]].ID); id != "" {
-					candidates[pos] = base + "|" + id
-				} else {
-					candidates[pos] = base + "#" + strconv.Itoa(pos+1)
-				}
-			}
-		}
-		for pos, i := range group {
-			candidate := candidates[pos]
-			k := candidate
+			candidate := k
 			for n := 2; used[k]; n++ {
 				k = fmt.Sprintf("%s#%d", candidate, n)
 			}
 			result[i] = k
 			used[k] = true
+			if _, known := old[k]; !known && hasLegacy && !used[base] {
+				if legacy < 0 || (!scoresEqual(gs[legacy].Score, legacyScore) && scoresEqual(g.Score, legacyScore)) {
+					legacy = i
+				}
+			}
+		}
+		if legacy >= 0 && !used[base] {
+			result[legacy] = base
+			used[base] = true
 		}
 	}
 	return result
@@ -315,8 +348,13 @@ type pushProgress struct {
 	Sent int    `json:"sent"`
 }
 
-func batchFingerprint(msgs []notification) string {
+func batchFingerprint(c config, msgs []notification) string {
 	h := sha256.New()
+	// A different recipient has not received any part of this batch.
+	for _, field := range []string{c.JWXT.Username, c.Bark.Server, c.Bark.Key} {
+		h.Write([]byte(field))
+		h.Write([]byte{0})
+	}
 	for _, m := range msgs {
 		h.Write([]byte(m.Title))
 		h.Write([]byte{0})
@@ -346,9 +384,15 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 	next := map[string]string{}
 	maps.Copy(next, old)
 	var added, changed []string
+	migrated := false
 	for i, k := range keys(gs, old) {
 		g := gs[i]
 		score, ok := old[k]
+		if id := strings.TrimSpace(g.ID); ok && id != "" && strings.TrimSpace(g.No) != "" && k == g.baseKey() {
+			delete(next, k)
+			k += "|" + id
+			migrated = true
+		}
 		if old != nil && ok && scoresEqual(score, g.Score) {
 			next[k] = score
 			continue
@@ -378,6 +422,11 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 	}
 	avg := average(gs)
 	if len(added)+len(changed) == 0 {
+		if migrated {
+			if err := saveJSON(cachePath, next); err != nil {
+				return "", err
+			}
+		}
 		_ = os.Remove(progressPath)
 		suffix := ""
 		if avg != "" {
@@ -387,19 +436,25 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 		s.app.logf("没有成绩变化")
 		if always {
 			if err := send(ctx, notification{Title: "Find-Score 查询完成", Body: summary}); err != nil {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
 				s.app.logf("回执通知发送失败: %v", err)
 				summary += "（⚠️ Bark 推送失败）"
 			}
 		}
 		return summary, nil
 	}
+	// API row order may change between retries. Keep chunk boundaries stable.
+	slices.Sort(added)
+	slices.Sort(changed)
 	msgs := splitGradeMessages(added, changed, avg, maxBarkBodyBytes)
 	start := 0
 	var fp string
 	if len(msgs) > 1 {
-		fp = batchFingerprint(msgs)
+		fp = batchFingerprint(c, msgs)
 		var prog pushProgress
-		if readJSON(progressPath, &prog) == nil && prog.Hash == fp && prog.Sent > 0 && prog.Sent < len(msgs) {
+		if readJSON(progressPath, &prog) == nil && prog.Hash == fp && prog.Sent > 0 && prog.Sent <= len(msgs) {
 			start = prog.Sent
 		}
 	}
@@ -408,12 +463,17 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 		bodies = append(bodies, msgs[i].Body)
 	}
 	for i := start; i < len(msgs); i++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if err := send(ctx, msgs[i]); err != nil {
 			return "", fmt.Errorf("Bark 通知失败，缓存未更新，下次会重试: %w", err)
 		}
 		bodies = append(bodies, msgs[i].Body)
-		if len(msgs) > 1 && i+1 < len(msgs) {
-			_ = saveJSON(progressPath, pushProgress{Hash: fp, Sent: i + 1})
+		if len(msgs) > 1 {
+			if err := saveJSON(progressPath, pushProgress{Hash: fp, Sent: i + 1}); err != nil {
+				s.app.logf("保存推送进度失败，重试时可能重复通知: %v", err)
+			}
 		}
 	}
 	s.app.logf("已发送 %d 条成绩变化（%d 条推送）", len(added)+len(changed), len(msgs))

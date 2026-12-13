@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,53 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+func TestCookieImportSignal(t *testing.T) {
+	const helper = "FIND_SCORE_TEST_COOKIE_IMPORT"
+	if os.Getenv(helper) == "1" {
+		os.Args = []string{"find-score", "cookie", "-i"}
+		main()
+		return
+	}
+	t.Parallel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sig := range []os.Signal{unix.SIGINT, unix.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestCookieImportSignal$")
+			cmd.Env = append(os.Environ(), helper+"=1", "FIND_SCORE_HOME="+dir)
+			cmd.Dir = dir
+			input, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			// Keep stdin open. Writing more than the pipe buffer ensures the
+			// subprocess has begun reading before it receives the signal.
+			if _, err := input.Write(bytes.Repeat([]byte(" "), maxCookieInputBytes)); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			var exit *exec.ExitError
+			if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 130 {
+				t.Fatalf("expected signal exit 130, got %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, cookieFile)); !os.IsNotExist(err) {
+				t.Fatal("canceled import wrote a cookie file")
+			}
+		})
+	}
+}
 
 func newTestApp(t *testing.T) (*app, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
