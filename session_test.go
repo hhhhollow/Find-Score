@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/emmansun/gmsm/sm2"
 )
@@ -215,7 +216,10 @@ func TestLogin(t *testing.T) {
 			c.JWXT.Password = "fake"
 			s := a.newSession(nil)
 			if mode == "renew" || mode == "fallback" {
-				s.Jar = newJar([]cookie{{"TGC", "a", ".sso.bistu.edu.cn", "/", true}, {"TGC", "b", "sso.bistu.edu.cn", "/", true}})
+				s.Jar = newJar([]cookie{
+					{Name: "TGC", Value: "a", Domain: ".sso.bistu.edu.cn", Path: "/", Secure: true},
+					{Name: "TGC", Value: "b", Domain: "sso.bistu.edu.cn", Path: "/", Secure: true},
+				})
 			}
 			submissions := 0
 			s.Transport = transport(func(r *http.Request) (*http.Response, error) {
@@ -426,7 +430,10 @@ func TestFetchSession(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			a, _, _ := newTestApp(t)
-			if err := saveJSON(a.path(cookieFile), []cookie{{"TGC", "t", "sso.bistu.edu.cn", "/", true}, {"_WEU", "old", jwHost, "/", true}}); err != nil {
+			if err := saveJSON(a.path(cookieFile), []cookie{
+				{Name: "TGC", Value: "t", Domain: "sso.bistu.edu.cn", Path: "/", Secure: true},
+				{Name: "_WEU", Value: "old", Domain: jwHost, Path: "/", Secure: true},
+			}); err != nil {
 				t.Fatal(err)
 			}
 			s := a.newSession(nil)
@@ -494,5 +501,124 @@ func TestFetchSession(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCookieTTLIdentityAndDefaults(t *testing.T) {
+	t.Parallel()
+	// Array import without explicit domain routes TGC to SSO domain.
+	cs, err := parseCookies(`[{"name":"TGC","value":"tok"}]`, true)
+	if err != nil || len(cs) != 1 || cs[0].Domain != ssoDomain {
+		t.Fatalf("array TGC domain default failed: %+v (%v)", cs, err)
+	}
+
+	// Switching between host-only and explicit same-domain must replace/delete cleanly.
+	u, _ := url.Parse(jw + "/")
+	j := newJar(nil)
+	j.SetCookies(u, []*http.Cookie{{Name: "session", Value: "v1", Path: "/"}})
+	j.SetCookies(u, []*http.Cookie{{Name: "session", Value: "v2", Path: "/", Domain: jwHost}})
+	j.SetCookies(u, []*http.Cookie{{Name: "session", Value: "v3", Path: "/"}})
+	if got := newJar(j.snapshot()).Cookies(u); len(got) != 1 || got[0].Value != "v3" {
+		t.Fatalf("host-only/domain replace diverged: %+v snapshot=%+v", got, j.snapshot())
+	}
+	j.markClean()
+	j.SetCookies(u, []*http.Cookie{{Name: "session", Domain: jwHost, Path: "/", MaxAge: -1}})
+	if !j.changed() || len(j.snapshot()) != 0 || len(newJar(j.snapshot()).Cookies(u)) != 0 {
+		t.Fatalf("host-only deletion via explicit domain failed: dirty=%t snapshot=%+v", j.changed(), j.snapshot())
+	}
+
+	// Expiry is persisted, extending expiry marks jar dirty, and expired cookies are pruned.
+	j2 := newJar(nil)
+	exp1 := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	exp2 := exp1.Add(time.Hour)
+	j2.SetCookies(u, []*http.Cookie{{Name: "sid", Value: "same", Path: "/", Expires: exp1}})
+	j2.markClean()
+	j2.SetCookies(u, []*http.Cookie{{Name: "sid", Value: "same", Path: "/", Expires: exp2}})
+	if !j2.changed() {
+		t.Fatal("extending cookie expiry did not mark jar dirty")
+	}
+	expired := cookie{Name: "old", Value: "v", Domain: jwHost, Path: "/", Secure: true, Expires: time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano)}
+	if got := newJar([]cookie{expired}).Cookies(u); len(got) != 0 {
+		t.Fatalf("expired cookie resurrected: %+v", got)
+	}
+}
+
+func TestSessionHardeningRegressions(t *testing.T) {
+	t.Parallel()
+	// Malformed rows are rejected; large numeric WID preserves exact precision; string false/0 flags are falsy.
+	for _, badRow := range []string{`{}`, `{"XNXQDM":"T","KCH":"CS","KCM":"课程"}`, `{"XNXQDM":"T","KCH":"CS","KCM":"课程","XSZCJ":{"error":1}}`} {
+		a, _, _ := newTestApp(t)
+		s := a.newSession(nil)
+		s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[`+badRow+`]}}}`), nil
+		})
+		if _, err := s.pages(context.Background()); err == nil {
+			t.Fatalf("accepted malformed row %s", badRow)
+		}
+	}
+	a, _, _ := newTestApp(t)
+	s := a.newSession(nil)
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"KCH":"A","WID":9007199254740993,"XSZCJ":90.0,"FXCJ":"0"}]}}}`), nil
+	})
+	gs, err := s.pages(context.Background())
+	if err != nil || len(gs) != 1 || gs[0].ID != "9007199254740993" || gs[0].Items {
+		t.Fatalf("precision/flag regression: %+v (%v)", gs, err)
+	}
+	var ssoFlags ssoReply
+	if err := json.Unmarshal([]byte(`{"data":{"mfa":"false","captcha":"0"}}`), &ssoFlags); err != nil || ssoFlags.risk() {
+		t.Fatalf("string false/0 flagged as risk: %+v (%v)", ssoFlags, err)
+	}
+
+	// Canceled requests strip URLs/tokens from returned errors.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelHTTP := transport(func(r *http.Request) (*http.Response, error) { cancel(); return nil, context.Canceled })
+	a2, _, _ := newTestApp(t)
+	a2.notifyClient = &http.Client{Transport: cancelHTTP, CheckRedirect: noRedirect}
+	if err := a2.send(ctx, config{Bark: barkConfig{Server: "https://notify.test", Key: "SECRET_KEY"}}, notification{}); !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "SECRET_KEY") {
+		t.Fatalf("bark cancel leaked secret: %v", err)
+	}
+	s2 := a2.newSession(nil)
+	s2.Transport = cancelHTTP
+	if _, _, err := s2.request(ctx, jw+"/cas?ticket=SECRET_TICKET", nil, false); !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "SECRET_TICKET") {
+		t.Fatalf("school cancel leaked ticket: %v", err)
+	}
+
+	// Renewal that still yields 401 drops stale TGC and falls back to full password login when credentials exist.
+	a3, _, _ := newTestApp(t)
+	if err := saveJSON(a3.path(cookieFile), []cookie{
+		{Name: "TGC", Value: "stale", Domain: ssoDomain, Path: "/", Secure: true},
+		{Name: "_WEU", Value: "old", Domain: jwHost, Path: "/", Secure: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s3 := a3.newSession(nil)
+	var renewals, freshLogins int
+	s3.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/login":
+			if _, err := r.Cookie("TGC"); err == nil {
+				renewals++
+				res := response(r, 302, "")
+				res.Header.Set("Location", jw+"/cas?ticket=t")
+				return res, nil
+			}
+			freshLogins++
+			return response(r, 200, ""), nil
+		case "/cas":
+			res := response(r, 200, "")
+			res.Header.Set("Set-Cookie", "_WEU=bad; Path=/")
+			return res, nil
+		case "/jwapp/sys/cjzhcxapp/*default/index.do":
+			return response(r, 200, ""), nil
+		case "/jwapp/sys/cjzhcxapp/modules/wdcj/cxwdcj.do":
+			return response(r, 401, ""), nil
+		default:
+			t.Fatal(r.URL.Path)
+			return nil, nil
+		}
+	})
+	if _, err := s3.fetch(context.Background(), config{JWXT: jwxtConfig{Username: "u", Password: "p"}}); err == nil || renewals != 1 || freshLogins != 1 {
+		t.Fatalf("expected single renewal + fallback password login, got err=%v renewals=%d freshLogins=%d", err, renewals, freshLogins)
 	}
 }

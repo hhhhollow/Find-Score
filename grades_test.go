@@ -301,3 +301,100 @@ func TestDetailsCancelStopsCompare(t *testing.T) {
 		t.Fatalf("cache modified on canceled details: %+v (%v)", cached, err)
 	}
 }
+
+func TestDuplicateReductionAndNumericEquivalence(t *testing.T) {
+	t.Parallel()
+	// 1 -> 2 -> 1 reduction must keep WID-bound row instead of collapsing onto legacy key.
+	a, _, _ := newTestApp(t)
+	s := a.newSession(nil)
+	send := func(context.Context, notification) error { return nil }
+	one := grade{Term: "T", No: "CS", ID: "A", Score: "55"}
+	two := grade{Term: "T", No: "CS", ID: "B", Score: "75"}
+	if _, err := s.compare(context.Background(), config{}, []grade{one}, false, send); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.compare(context.Background(), config{}, []grade{one, two}, false, send); err != nil {
+		t.Fatal(err)
+	}
+	two.Score = "55"
+	body, err := s.compare(context.Background(), config{}, []grade{two}, false, send)
+	if err != nil || !strings.Contains(body, "75 → 55") {
+		t.Fatalf("dropped duplicate missed change: body=%q err=%v", body, err)
+	}
+	// When A reappears unchanged, no spurious change is emitted.
+	body, err = s.compare(context.Background(), config{}, []grade{one, two}, false, send)
+	if err != nil || !strings.Contains(body, "暂无新成绩") {
+		t.Fatalf("reappearing legacy row caused false alert: body=%q err=%v", body, err)
+	}
+
+	// 2 -> 1 when both rows originally used WID keys must not flag remaining row as new.
+	a2, _, _ := newTestApp(t)
+	s2 := a2.newSession(nil)
+	pair := []grade{{Term: "T", No: "CS", ID: "A", Score: "55"}, {Term: "T", No: "CS", ID: "B", Score: "75"}}
+	if _, err := s2.compare(context.Background(), config{}, pair, false, send); err != nil {
+		t.Fatal(err)
+	}
+	body, err = s2.compare(context.Background(), config{}, pair[1:], false, send)
+	if err != nil || !strings.Contains(body, "暂无新成绩") {
+		t.Fatalf("2->1 flagged existing WID row as new: %q (%v)", body, err)
+	}
+
+	// Numeric equivalence (90.0 vs 90) suppresses upgrade noise while preserving text grades.
+	if !scoresEqual("90.0", "90") || scoresEqual("90", "91") || scoresEqual("通过", "优秀") {
+		t.Fatal("scoresEqual mismatch")
+	}
+}
+
+func TestLongCourseNamePreservesScoreAndChunkResume(t *testing.T) {
+	t.Parallel()
+	// Ultra-long course name must be trimmed without dropping the score transition.
+	a, _, _ := newTestApp(t)
+	if err := saveJSON(a.path(cacheFile), map[string]string{"T|CS": "90"}); err != nil {
+		t.Fatal(err)
+	}
+	var bodies []string
+	s := a.newSession(nil)
+	gs := []grade{{Term: "T", Name: strings.Repeat("长", 1100), No: "CS", Score: "99"}}
+	if _, err := s.compare(context.Background(), config{}, gs, false, func(_ context.Context, n notification) error {
+		bodies = append(bodies, n.Body)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(bodies, ""), "90 → 99") {
+		t.Fatalf("score truncated out of notification: %q", bodies)
+	}
+
+	// Multi-chunk push resumes from unconfirmed chunk instead of replaying confirmed chunks.
+	a2, _, _ := newTestApp(t)
+	if err := saveJSON(a2.path(cacheFile), map[string]string{"T|OLD": "90"}); err != nil {
+		t.Fatal(err)
+	}
+	var many []grade
+	for i := range 45 {
+		many = append(many, grade{Term: "2025-2026-1", Name: fmt.Sprintf("高等数学与实验课程%02d", i), No: fmt.Sprint(i), Score: "80", Credit: "2"})
+	}
+	s2 := a2.newSession(nil)
+	var delivered []notification
+	failedOnce := false
+	send := func(_ context.Context, n notification) error {
+		if len(delivered) == 1 && !failedOnce {
+			failedOnce = true
+			return errors.New("transient push error")
+		}
+		delivered = append(delivered, n)
+		return nil
+	}
+	if _, err := s2.compare(context.Background(), config{}, many, false, send); err == nil || !failedOnce {
+		t.Fatal("expected partial failure")
+	}
+	if _, err := s2.compare(context.Background(), config{}, many, false, send); err != nil {
+		t.Fatal(err)
+	}
+	if len(delivered) != 2 || delivered[0].Title == delivered[1].Title {
+		t.Fatalf("expected exactly 2 distinct chunks delivered, got %d (%+v)", len(delivered), delivered)
+	}
+	if _, err := os.Stat(a2.path(progressFile)); !os.IsNotExist(err) {
+		t.Fatalf("progress file not cleaned up: %v", err)
+	}
+}

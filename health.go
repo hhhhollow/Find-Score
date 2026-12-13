@@ -17,6 +17,7 @@ const (
 	riskTitle      = "⚠️ Find-Score 风控告警"
 	alertKindError = "error"
 	alertKindRisk  = "risk"
+	maxFutureSkew  = 5 * time.Minute
 )
 
 type status struct {
@@ -27,19 +28,49 @@ type status struct {
 	Failures    int     `json:"consecutive_failures"`
 	Notified    float64 `json:"last_error_notified_at"`
 	AlertKind   string  `json:"last_alert_type,omitempty"`
+	Account     string  `json:"account,omitempty"`
+}
+
+func (a *app) readStatus() (status, bool, error) {
+	var st status
+	err := readJSON(a.path(statusFile), &st)
+	if os.IsNotExist(err) {
+		return status{}, false, nil
+	}
+	if err != nil {
+		return status{}, true, err
+	}
+	if st.State != "HEALTHY" && st.State != "UNHEALTHY" {
+		return status{}, true, errors.New("健康状态文件缺少有效 status 字段")
+	}
+	return st, true, nil
 }
 
 func (a *app) loadStatus() (status, error) {
-	var st status
-	err := readJSON(a.path(statusFile), &st)
+	st, exists, err := a.readStatus()
+	if err != nil {
+		return status{}, err
+	}
+	if !exists {
+		return status{}, nil
+	}
+	return st, nil
+}
+
+func (a *app) loadStatusForCheck() (status, error) {
+	st, exists, err := a.readStatus()
+	if err == nil {
+		if !exists {
+			return status{}, nil
+		}
+		return st, nil
+	}
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) && !os.IsNotExist(err) {
 		return status{}, err
 	}
-	if err != nil {
-		return status{}, nil
-	}
-	return st, nil
+	a.logf("健康状态文件损坏，将重新建立记录")
+	return status{}, nil
 }
 
 func (st status) health(interval int, now time.Time) (string, bool) {
@@ -47,12 +78,18 @@ func (st status) health(interval int, now time.Time) (string, bool) {
 	if state == "" {
 		return "⚪ 尚无查询记录", true
 	}
+	if state != "HEALTHY" && state != "UNHEALTHY" {
+		return "🔴 INVALID（无效状态：" + state + "）", false
+	}
 	var ts time.Time
 	for _, layout := range []string{time.DateTime, time.RFC3339, "2006-01-02T15:04:05"} {
 		if t, err := time.ParseInLocation(layout, st.LastSuccess, time.Local); err == nil {
 			ts = t
 			break
 		}
+	}
+	if !ts.IsZero() && ts.Sub(now) > maxFutureSkew {
+		return fmt.Sprintf("🟡 INVALID（上次成功时间位于未来：%s）", st.LastSuccess), false
 	}
 	detail := ""
 	if ts.IsZero() && state == "HEALTHY" {
@@ -71,8 +108,19 @@ func (st status) health(interval int, now time.Time) (string, bool) {
 }
 
 func (a *app) printHealth(interval int) (bool, error) {
+	return a.printHealthFor(interval, "")
+}
+
+func (a *app) printHealthFor(interval int, username string) (bool, error) {
+	if want := accountID(username); want != "" {
+		if owner := a.currentAccountOwner(); owner != "" && owner != want {
+			fmt.Fprintln(a.stdout, "健康状态: 🟡 账号已变更，等待首次查询")
+			return false, nil
+		}
+	}
 	st, err := a.loadStatus()
 	if err != nil {
+		fmt.Fprintf(a.stdout, "健康状态: 🔴 INVALID（%v）\n", err)
 		return false, err
 	}
 	summary, ok := st.health(interval, time.Now())
@@ -103,7 +151,7 @@ func (st *status) update(ctx context.Context, c config, failure error, now time.
 				logf("恢复通知发送失败: %v", err)
 			}
 		}
-		*st = status{State: "HEALTHY", LastSuccess: stamp, ErrorAt: st.ErrorAt}
+		*st = status{State: "HEALTHY", LastSuccess: stamp, ErrorAt: st.ErrorAt, Account: st.Account}
 		return
 	}
 	if st.State != "UNHEALTHY" {
@@ -164,7 +212,12 @@ func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 		return err
 	}
 	defer closeLog()
-	st, err := a.loadStatus()
+	if switched, switchErr := a.switchAccount(c.JWXT.Username); switchErr != nil {
+		return switchErr
+	} else if switched {
+		a.logf("检测到学号变更，已隔离原账号数据")
+	}
+	st, err := a.loadStatusForCheck()
 	if err != nil {
 		return err
 	}
@@ -180,12 +233,18 @@ func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 	}
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		a.logf("收到中断信号，已取消本次查询")
-		return err
+		return context.Canceled
 	}
 	if err != nil {
 		a.logError(err)
 	}
 	st.update(ctx, c, err, time.Now(), send, a.logf)
+	if acc := accountID(c.JWXT.Username); acc != "" {
+		st.Account = acc
+		if ownerErr := a.setAccountOwner(acc); ownerErr != nil {
+			a.logError(ownerErr)
+		}
+	}
 	if saveErr := saveJSON(a.path(statusFile), st); saveErr != nil {
 		a.logError(saveErr)
 		return errors.Join(err, saveErr)

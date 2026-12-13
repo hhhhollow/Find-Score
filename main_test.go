@@ -147,7 +147,7 @@ func TestCLI(t *testing.T) {
 	if got := runOut(t, a, stdout, "logs"); strings.TrimSpace(got) != "暂无日志" {
 		t.Fatal("empty log output:", got)
 	}
-	for _, args := range []string{"cookie -i --clear", "cookie -i secret", "cookie secret", "logs -n -1", "bad", "check --bad"} {
+	for _, args := range []string{"cookie -i --clear", "cookie -i secret", "cookie secret", "logs -n -1", "bad", "check --bad", "--version extra", "--help extra", "help extra"} {
 		if !errors.Is(a.run(context.Background(), strings.Fields(args)), usage) {
 			t.Fatal(args)
 		}
@@ -506,9 +506,98 @@ func TestLaunchSummaryAndServiceStatus(t *testing.T) {
 		t.Fatalf("expected restart hint, got:\n%s", stdout.String())
 	}
 
-	// Unloaded job returns unloaded sentinel error.
+	// Unloaded job returns unloaded sentinel error even if log path is unreadable.
 	stdout.Reset()
+	if err := os.Mkdir(a.path(logFile), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.serviceStatus(plistPath, def, c, nil, nil, false); !errors.Is(err, unloaded) {
 		t.Fatalf("expected unloaded, got %v", err)
+	}
+	if err := os.Remove(a.path(logFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Loaded program mismatch against current executable triggers restart hint and error.
+	stdout.Reset()
+	if err := atomicWrite(plistPath, def); err != nil {
+		t.Fatal(err)
+	}
+	wrongProg := []byte("gui/501/test = {\n\tstate = not running\n\tprogram = /old/find-score\n\truns = 5\n\tlast exit code = 0\n}\n")
+	if err := a.serviceStatus(plistPath, def, c, nil, wrongProg, true); err == nil || !strings.Contains(stdout.String(), "find-score restart") {
+		t.Fatalf("expected program mismatch error, got err=%v out=%s", err, stdout.String())
+	}
+
+	// Invalid status.json payloads (truncated, wrong type, missing state, far future) all fail status check.
+	for _, raw := range []string{`{"status":"UNHEALTHY",`, `{"status":"UNHEALTHY","consecutive_failures":"3"}`, `{"last_success_at":"2000-01-01 10:00:00"}`, `{"status":"HEALTHY","last_success_at":"2090-12-01 10:00:00"}`} {
+		stdout.Reset()
+		if err := atomicWrite(a.path(statusFile), []byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.serviceStatus(plistPath, def, c, nil, sample, true); err == nil {
+			t.Fatalf("status succeeded with invalid health data %s: %s", raw, stdout.String())
+		}
+	}
+}
+
+func TestAccountSwitchIsolation(t *testing.T) {
+	t.Parallel()
+	a, _, _ := newTestApp(t)
+	score := 90
+	var pushes []string
+	a.schoolClient = func(cs []cookie) *session {
+		return &session{
+			app: a,
+			Client: &http.Client{
+				Jar:           newJar(cs),
+				CheckRedirect: noRedirect,
+				Transport: transport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.String() != listURL {
+						return response(r, 403, ""), nil
+					}
+					if ck, err := r.Cookie("_WEU"); err == nil && ck.Value == "user-A" {
+						return response(r, 200, fmt.Sprintf(`{"code":"0","datas":{"cxwdcj":{"rows":[{"XNXQDM":"T","KCH":"CS","KCM":"A-ONLY","XSZCJ":"%d"}]}}}`, score)), nil
+					}
+					return response(r, 401, ""), nil
+				}),
+			},
+		}
+	}
+	a.notifyClient = &http.Client{
+		CheckRedirect: noRedirect,
+		Transport: transport(func(r *http.Request) (*http.Response, error) {
+			pushes = append(pushes, r.URL.Path)
+			return response(r, 200, `{"code":200}`), nil
+		}),
+	}
+	if err := atomicWrite(a.path(cookieFile), []byte(`{"_WEU":"user-A"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(a.path(configFile), []byte(`{"jwxt":{"username":"A","password":"pw"},"bark":{"key":"destA"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.run(context.Background(), []string{"check"}); err != nil {
+		t.Fatal(err)
+	}
+	pushes = nil
+	if err := atomicWrite(a.path(configFile), []byte(`{"jwxt":{"username":"B","password":"pw"},"bark":{"key":"destB"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	score = 95
+	if err := a.run(context.Background(), []string{"check"}); err == nil {
+		t.Fatal("account B reused account A session")
+	}
+	if len(pushes) != 0 {
+		t.Fatalf("sent notification after switching to unauthenticated account B: %v", pushes)
+	}
+	// Switching back to A restores A's archived session and cache cleanly.
+	if err := atomicWrite(a.path(configFile), []byte(`{"jwxt":{"username":"A","password":"pw"},"bark":{"key":"destA"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.run(context.Background(), []string{"check"}); err != nil {
+		t.Fatalf("switching back to A failed: %v", err)
+	}
+	if len(pushes) != 1 || pushes[0] != "/destA/" {
+		t.Fatalf("expected restored A update to /destA/, got %v", pushes)
 	}
 }

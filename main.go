@@ -50,7 +50,7 @@ func (a *app) showConfig(c config) error {
 	for _, w := range c.Warnings {
 		fmt.Fprintln(a.stdout, "⚠️", w)
 	}
-	_, err := a.printHealth(c.Interval)
+	_, err := a.printHealthFor(c.Interval, c.JWXT.Username)
 	return err
 }
 
@@ -113,9 +113,15 @@ func runWithApp(ctx context.Context, a *app, args []string) error {
 	var n int
 	switch action {
 	case "-h", "--help", "help":
+		if len(args) != 0 {
+			return usage
+		}
 		fmt.Fprintln(stdout, help)
 		return nil
 	case "--version":
+		if len(args) != 0 {
+			return usage
+		}
 		fmt.Fprintln(stdout, "find-score", version)
 		return nil
 	case "check":

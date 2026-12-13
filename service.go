@@ -44,20 +44,47 @@ func plist(exe, dir string, minutes int) []byte {
 var unloaded = errors.New("后台任务未加载")
 
 func launch(ctx context.Context, args ...string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	out, err := exec.CommandContext(ctx, "/bin/launchctl", args...).CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("launchctl %s: %w %s", args[0], err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-func launchPrint(ctx context.Context, target string) ([]byte, bool) {
-	info, err := exec.CommandContext(ctx, "/bin/launchctl", "print", target).Output()
-	return info, err == nil
+func launchPrint(ctx context.Context, target string) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	cmd := exec.CommandContext(ctx, "/bin/launchctl", "print", target)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	info, err := cmd.Output()
+	if err == nil {
+		return info, true, nil
+	}
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && (exitErr.ExitCode() == 113 || exitErr.ExitCode() == 3) {
+		return nil, false, nil
+	}
+	msg := strings.TrimSpace(stderr.String())
+	if msg == "" {
+		return nil, false, fmt.Errorf("launchctl print: %w", err)
+	}
+	return nil, false, fmt.Errorf("launchctl print: %w %s", err, msg)
 }
 
-func launchSummary(info []byte) []string {
+func launchTopLevel(info []byte) ([]string, string) {
 	var lines []string
+	var program string
 	depth := 0
 	for _, raw := range strings.Split(string(info), "\n") {
 		line := strings.TrimSpace(raw)
@@ -70,19 +97,29 @@ func launchSummary(info []byte) []string {
 			}
 			continue
 		}
-		if depth == 1 && (strings.HasPrefix(line, "state =") || strings.HasPrefix(line, "runs =") || strings.HasPrefix(line, "last exit code =")) {
-			lines = append(lines, line)
+		if depth == 1 {
+			if strings.HasPrefix(line, "state =") || strings.HasPrefix(line, "runs =") || strings.HasPrefix(line, "last exit code =") {
+				lines = append(lines, line)
+			} else if rest, ok := strings.CutPrefix(line, "program ="); ok {
+				program = strings.TrimSpace(rest)
+			}
 		}
 		if strings.HasSuffix(line, "{") {
 			depth++
 		}
 	}
+	return lines, program
+}
+
+func launchSummary(info []byte) []string {
+	lines, _ := launchTopLevel(info)
 	return lines
 }
 
 func (a *app) serviceStatus(path string, def []byte, c config, configErr error, info []byte, loaded bool) error {
 	fmt.Fprintln(a.stdout, "定义文件:", path)
-	for _, line := range launchSummary(info) {
+	summaryLines, loadedProgram := launchTopLevel(info)
+	for _, line := range summaryLines {
 		fmt.Fprintln(a.stdout, line)
 	}
 	valid := false
@@ -93,10 +130,17 @@ func (a *app) serviceStatus(path string, def []byte, c config, configErr error, 
 		}
 	} else {
 		current, readErr := os.ReadFile(path)
-		valid = readErr == nil && bytes.Equal(current, def)
-		if valid {
+		fileValid := readErr == nil && bytes.Equal(current, def)
+		programMatch := !loaded || loadedProgram == "" || loadedProgram == a.exe
+		valid = fileValid && programMatch
+		switch {
+		case valid:
 			fmt.Fprintln(a.stdout, "后台程序:", a.exe)
-		} else {
+		case fileValid && !programMatch:
+			fmt.Fprintln(a.stdout, "已加载程序:", loadedProgram)
+			fmt.Fprintln(a.stdout, "定义文件程序:", a.exe)
+			fmt.Fprintln(a.stdout, "已加载后台程序与当前版本不一致，请执行 find-score restart")
+		default:
 			fmt.Fprintln(a.stdout, "后台任务定义缺失或已过期，请执行 find-score restart")
 		}
 	}
@@ -104,13 +148,11 @@ func (a *app) serviceStatus(path string, def []byte, c config, configErr error, 
 	if configErr != nil || interval <= 0 {
 		interval = defaultInterval
 	}
-	ok, err := a.printHealth(interval)
-	if err != nil {
-		return err
-	}
+	ok, healthErr := a.printHealthFor(interval, c.JWXT.Username)
 	fmt.Fprintln(a.stdout, "=== 最近日志 ===")
-	if err = a.logs(15); err != nil {
-		return err
+	logErr := a.logs(15)
+	if logErr != nil {
+		fmt.Fprintf(a.stdout, "读取日志失败: %v\n", logErr)
 	}
 	if !loaded {
 		return unloaded
@@ -118,10 +160,34 @@ func (a *app) serviceStatus(path string, def []byte, c config, configErr error, 
 	if configErr != nil {
 		return configErr
 	}
+	if healthErr != nil {
+		return healthErr
+	}
 	if !ok || !valid {
 		return errors.New("请检查后台任务或查询状态")
 	}
+	if logErr != nil {
+		return logErr
+	}
 	return nil
+}
+
+func bootstrapWithRetry(ctx context.Context, domain, target, path string) error {
+	if err := launch(ctx, "enable", target); err != nil {
+		return err
+	}
+	var bootErr error
+	for i := range 3 {
+		if i > 0 {
+			if err := sleepCtx(ctx, time.Duration(i)*300*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		if bootErr = launch(ctx, "bootstrap", domain, path); bootErr == nil {
+			return nil
+		}
+	}
+	return bootErr
 }
 
 func (a *app) service(ctx context.Context, action string) error {
@@ -144,7 +210,10 @@ func (a *app) service(ctx context.Context, action string) error {
 		_, err = a.stdout.Write(def)
 		return err
 	}
-	info, loaded := launchPrint(ctx, target)
+	info, loaded, printErr := launchPrint(ctx, target)
+	if printErr != nil {
+		return printErr
+	}
 	if action == "status" {
 		return a.serviceStatus(path, def, c, configErr, info, loaded)
 	}
@@ -160,13 +229,29 @@ func (a *app) service(ctx context.Context, action string) error {
 		fmt.Fprintln(a.stdout, "后台任务已停止")
 		return nil
 	}
-	if loaded {
+	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	oldDef, oldReadErr := os.ReadFile(path)
+	hadOld := oldReadErr == nil
+	if oldReadErr != nil && !os.IsNotExist(oldReadErr) {
+		return oldReadErr
+	}
+	wasLoaded := loaded
+	if wasLoaded {
 		if err = launch(ctx, "bootout", target); err != nil {
 			return err
 		}
 		// launchctl bootout can finish tearing down asynchronously; wait briefly before re-bootstrapping.
 		for range 10 {
-			if _, still := launchPrint(ctx, target); !still {
+			_, still, checkErr := launchPrint(ctx, target)
+			if checkErr != nil {
+				if errors.Is(checkErr, context.Canceled) {
+					return checkErr
+				}
+				break
+			}
+			if !still {
 				break
 			}
 			if err = sleepCtx(ctx, 200*time.Millisecond); err != nil {
@@ -174,28 +259,29 @@ func (a *app) service(ctx context.Context, action string) error {
 			}
 		}
 	}
-	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
+	restore := func(cause error) error {
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if hadOld {
+			if writeErr := atomicWrite(path, oldDef); writeErr != nil {
+				return fmt.Errorf("%w（恢复旧定义文件失败: %v）", cause, writeErr)
+			}
+			if wasLoaded {
+				if bootErr := bootstrapWithRetry(restoreCtx, domain, target, path); bootErr != nil {
+					return fmt.Errorf("%w（已恢复旧定义文件，但重新加载旧任务失败: %v）", cause, bootErr)
+				}
+				return fmt.Errorf("%w（已恢复原后台任务）", cause)
+			}
+			return fmt.Errorf("%w（已恢复旧定义文件）", cause)
+		}
+		_ = os.Remove(path)
+		return cause
 	}
 	if err = atomicWrite(path, def); err != nil {
-		return err
+		return restore(err)
 	}
-	if err = launch(ctx, "enable", target); err != nil {
-		return err
-	}
-	var bootErr error
-	for i := range 3 {
-		if i > 0 {
-			if err = sleepCtx(ctx, time.Duration(i)*300*time.Millisecond); err != nil {
-				return err
-			}
-		}
-		if bootErr = launch(ctx, "bootstrap", domain, path); bootErr == nil {
-			break
-		}
-	}
-	if bootErr != nil {
-		return bootErr
+	if err = bootstrapWithRetry(ctx, domain, target, path); err != nil {
+		return restore(err)
 	}
 	fmt.Fprintln(a.stdout, "后台任务已加载:", path)
 	return nil

@@ -149,4 +149,19 @@ func TestVerifyChain(t *testing.T) {
 	if verifyChain(state, x509.NewCertPool(), caPath, fetch) == nil {
 		t.Fatal("cache became trusted root")
 	}
+
+	// Partial cache containing lower intermediate must allow AIA lookup of upper intermediate.
+	partialPath := filepath.Join(t.TempDir(), caFile)
+	if err := atomicWrite(partialPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: lower.Raw})); err != nil {
+		t.Fatal(err)
+	}
+	partialFetch := func(_ context.Context, raw string) []*x509.Certificate {
+		if raw == "http://issuer.test/upper" {
+			return []*x509.Certificate{upper}
+		}
+		return nil
+	}
+	if err := verifyChain(state, pool, partialPath, partialFetch); err != nil {
+		t.Fatalf("partial cached intermediate did not participate in upward AIA lookup: %v", err)
+	}
 }

@@ -179,6 +179,26 @@ func verifyChain(state tls.ConnectionState, roots *x509.CertPool, caPath string,
 			}
 		}
 	}
+	// Include cached intermediates that actually sign the current chain so multi-hop AIA recovery can continue upward.
+	matched := append([]*x509.Certificate(nil), frontier...)
+	usedCached := make([]bool, len(cached))
+	for progress := true; progress; {
+		progress = false
+		for i, c := range cached {
+			if usedCached[i] || !intermediate(c) {
+				continue
+			}
+			for _, child := range matched {
+				if bytes.Equal(child.RawIssuer, c.RawSubject) && child.CheckSignatureFrom(c) == nil {
+					usedCached[i] = true
+					matched = append(matched, c)
+					progress = true
+					break
+				}
+			}
+		}
+	}
+	frontier = matched
 	// Bound total AIA fetch time below TLSHandshakeTimeout so background fetches do not linger.
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()

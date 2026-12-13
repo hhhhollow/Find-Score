@@ -4,6 +4,8 @@ cookies.json
 status.json
 ca_intermediates.pem
 .grade_monitor.lock
+.push_progress.json
+.accounts/
 *.log
 *.log.*
 launchd.stderr.log

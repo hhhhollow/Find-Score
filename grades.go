@@ -3,6 +3,8 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -12,11 +14,23 @@ import (
 	"strings"
 )
 
-const maxBarkBodyBytes = 3200
+const (
+	maxBarkBodyBytes   = 3200
+	maxCourseNameBytes = 240
+)
 
 type grade struct {
 	Term, No, Name, Score, Credit, ID, Usual, Final string
 	Items                                           bool
+}
+
+func scoresEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	na, oka := number(a)
+	nb, okb := number(b)
+	return oka && okb && na == nb
 }
 
 func keys(gs []grade, old map[string]string) []string {
@@ -29,42 +43,66 @@ func keys(gs []grade, old map[string]string) []string {
 		}
 		groups[key] = append(groups[key], i)
 	}
+	suffixedBases := map[string]bool{}
+	for k := range old {
+		if first := strings.IndexByte(k, '|'); first >= 0 {
+			if second := strings.IndexByte(k[first+1:], '|'); second >= 0 {
+				suffixedBases[k[:first+1+second]] = true
+			}
+		}
+	}
 	result := make([]string, len(gs))
 	used := map[string]bool{}
 	for _, base := range order {
 		group := groups[base]
-		legacy := -1
-		if len(group) == 1 {
-			legacy = group[0]
-		} else if score, ok := old[base]; ok {
-			// Keep the original unsuffixed key for the legacy row, even after reordering.
-			for _, i := range group {
-				id := strings.TrimSpace(gs[i].ID)
-				_, known := old[base+"|"+id]
-				if known && id != "" {
+		candidates := make([]string, len(group))
+		var unmatched []int
+		for pos, i := range group {
+			id := strings.TrimSpace(gs[i].ID)
+			if id != "" {
+				if _, known := old[base+"|"+id]; known {
+					candidates[pos] = base + "|" + id
 					continue
 				}
-				if gs[i].Score == score {
-					legacy = i
-					break
+			}
+			unmatched = append(unmatched, pos)
+		}
+		if len(group) == 1 && len(unmatched) == 1 {
+			pos := unmatched[0]
+			id := strings.TrimSpace(gs[group[pos]].ID)
+			_, hasBase := old[base]
+			if !hasBase && suffixedBases[base] && id != "" {
+				candidates[pos] = base + "|" + id
+			} else {
+				candidates[pos] = base
+			}
+		} else if len(unmatched) > 0 {
+			legacyPos := -1
+			if score, ok := old[base]; ok {
+				for _, pos := range unmatched {
+					if scoresEqual(gs[group[pos]].Score, score) {
+						legacyPos = pos
+						break
+					}
 				}
-				if legacy < 0 {
-					legacy = i
+				if legacyPos < 0 {
+					legacyPos = unmatched[0]
 				}
 			}
-			if legacy < 0 {
-				legacy = group[0]
+			for _, pos := range unmatched {
+				if pos == legacyPos {
+					candidates[pos] = base
+					continue
+				}
+				if id := strings.TrimSpace(gs[group[pos]].ID); id != "" {
+					candidates[pos] = base + "|" + id
+				} else {
+					candidates[pos] = base + "#" + strconv.Itoa(pos+1)
+				}
 			}
 		}
 		for pos, i := range group {
-			candidate := base
-			if i != legacy {
-				if id := strings.TrimSpace(gs[i].ID); id != "" {
-					candidate += "|" + id
-				} else {
-					candidate += "#" + strconv.Itoa(pos+1)
-				}
-			}
+			candidate := candidates[pos]
 			k := candidate
 			for n := 2; used[k]; n++ {
 				k = fmt.Sprintf("%s#%d", candidate, n)
@@ -120,9 +158,9 @@ func termName(term, user string) string {
 }
 
 func (g grade) format(user, previous string, updated bool) string {
-	lines := []string{g.Name}
+	lines := []string{truncateUTF8(g.Name, maxCourseNameBytes)}
 	if g.Term != "" {
-		lines = append(lines, "学期："+termName(g.Term, user))
+		lines = append(lines, "学期："+truncateUTF8(termName(g.Term, user), 120))
 	}
 	if g.Usual != "" {
 		lines = append(lines, "平时成绩："+g.Usual)
@@ -142,6 +180,9 @@ func (g grade) format(user, previous string, updated bool) string {
 }
 
 func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
@@ -158,6 +199,26 @@ func truncateUTF8(s string, maxBytes int) string {
 		end = i
 	}
 	return s[:end] + ellipsis
+}
+
+func fitGradeItem(item string, maxBytes int) string {
+	if len(item) <= maxBytes {
+		return item
+	}
+	if first, rest, ok := strings.Cut(item, "\n"); ok {
+		if len(rest)+1 < maxBytes {
+			return truncateUTF8(first, maxBytes-len(rest)-1) + "\n" + rest
+		}
+		for _, line := range strings.Split(rest, "\n") {
+			if strings.HasPrefix(line, "总成绩：") {
+				if len(line)+1 < maxBytes {
+					return truncateUTF8(first, maxBytes-len(line)-1) + "\n" + line
+				}
+				return truncateUTF8(line, maxBytes)
+			}
+		}
+	}
+	return truncateUTF8(item, maxBytes)
 }
 
 func splitGradeMessages(added, changed []string, avg string, maxBytes int) []notification {
@@ -202,10 +263,14 @@ func splitGradeMessages(added, changed []string, avg string, maxBytes int) []not
 		if len(items) == 0 {
 			return
 		}
-		appendPiece(header + "\n\n" + items[0])
+		first := items[0]
+		if avail := maxBytes - len(header) - 2; avail > 0 {
+			first = fitGradeItem(first, avail)
+		}
+		appendPiece(header + "\n\n" + first)
 		cont := header + "（续）\n\n"
 		for _, item := range items[1:] {
-			item = truncateUTF8(item, maxBytes)
+			item = fitGradeItem(item, maxBytes)
 			if cur.Len() > 0 && cur.Len()+2+len(item) <= maxBytes {
 				cur.WriteString("\n\n")
 				cur.WriteString(item)
@@ -216,7 +281,7 @@ func splitGradeMessages(added, changed []string, avg string, maxBytes int) []not
 				cur.WriteString(cont)
 				cur.WriteString(item)
 			} else {
-				cur.WriteString(item)
+				cur.WriteString(fitGradeItem(item, maxBytes))
 			}
 		}
 	}
@@ -243,11 +308,28 @@ func splitGradeMessages(added, changed []string, avg string, maxBytes int) []not
 	return msgs
 }
 
+type pushProgress struct {
+	Hash string `json:"hash"`
+	Sent int    `json:"sent"`
+}
+
+func batchFingerprint(msgs []notification) string {
+	h := sha256.New()
+	for _, m := range msgs {
+		h.Write([]byte(m.Title))
+		h.Write([]byte{0})
+		h.Write([]byte(m.Body))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (s *session) compare(ctx context.Context, c config, gs []grade, always bool, send func(context.Context, notification) error) (string, error) {
 	if len(gs) == 0 {
 		return "", errors.New("成绩接口返回空列表")
 	}
 	cachePath := s.app.path(cacheFile)
+	progressPath := s.app.path(progressFile)
 	var old map[string]string
 	if err := readJSON(cachePath, &old); err != nil {
 		var pathErr *os.PathError
@@ -264,9 +346,13 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 	var added, changed []string
 	for i, k := range keys(gs, old) {
 		g := gs[i]
-		next[k] = g.Score
 		score, ok := old[k]
-		if old == nil || ok && score == g.Score {
+		if old != nil && ok && scoresEqual(score, g.Score) {
+			next[k] = score
+			continue
+		}
+		next[k] = g.Score
+		if old == nil {
 			continue
 		}
 		if err := s.details(ctx, &g); err != nil {
@@ -285,10 +371,12 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 			return "", fmt.Errorf("Bark 初始化通知失败: %w", err)
 		}
 		s.app.logf("%s", body)
+		_ = os.Remove(progressPath)
 		return "✅ " + body, saveJSON(cachePath, next)
 	}
 	avg := average(gs)
 	if len(added)+len(changed) == 0 {
+		_ = os.Remove(progressPath)
 		suffix := ""
 		if avg != "" {
 			suffix = "，总加权 " + avg
@@ -304,13 +392,32 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 		return summary, nil
 	}
 	msgs := splitGradeMessages(added, changed, avg, maxBarkBodyBytes)
+	start := 0
+	var fp string
+	if len(msgs) > 1 {
+		fp = batchFingerprint(msgs)
+		var prog pushProgress
+		if readJSON(progressPath, &prog) == nil && prog.Hash == fp && prog.Sent > 0 && prog.Sent < len(msgs) {
+			start = prog.Sent
+		}
+	}
 	bodies := make([]string, 0, len(msgs))
-	for _, msg := range msgs {
-		if err := send(ctx, msg); err != nil {
+	for i := 0; i < start; i++ {
+		bodies = append(bodies, msgs[i].Body)
+	}
+	for i := start; i < len(msgs); i++ {
+		if err := send(ctx, msgs[i]); err != nil {
 			return "", fmt.Errorf("Bark 通知失败，缓存未更新，下次会重试: %w", err)
 		}
-		bodies = append(bodies, msg.Body)
+		bodies = append(bodies, msgs[i].Body)
+		if len(msgs) > 1 && i+1 < len(msgs) {
+			_ = saveJSON(progressPath, pushProgress{Hash: fp, Sent: i + 1})
+		}
 	}
 	s.app.logf("已发送 %d 条成绩变化（%d 条推送）", len(added)+len(changed), len(msgs))
-	return strings.Join(bodies, "\n\n"), saveJSON(cachePath, next)
+	if err := saveJSON(cachePath, next); err != nil {
+		return "", err
+	}
+	_ = os.Remove(progressPath)
+	return strings.Join(bodies, "\n\n"), nil
 }

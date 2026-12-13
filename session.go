@@ -166,7 +166,7 @@ func (s *session) request(ctx context.Context, raw string, body []byte, follow b
 		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
-				return nil, nil, err
+				return nil, nil, context.Canceled
 			}
 			return nil, nil, fmt.Errorf("访问 %s 失败: %s", u.Hostname(), safeNetErr(err))
 		}
@@ -203,7 +203,11 @@ func truth(v any) bool {
 	case bool:
 		return x
 	case string:
-		return x != ""
+		s := strings.ToLower(strings.TrimSpace(x))
+		return s != "" && s != "0" && s != "false" && s != "no" && s != "off" && s != "null" && s != "none"
+	case json.Number:
+		n, err := x.Float64()
+		return err == nil && n != 0
 	case float64:
 		return x != 0
 	case []any:
@@ -257,27 +261,42 @@ func (s *session) saveCookies() error {
 	return nil
 }
 
-func (s *session) login(ctx context.Context, c config) error {
-	if s.jar().value("TGC") != "" {
-		keep := slices.DeleteFunc(s.jar().snapshot(), func(c cookie) bool {
-			return strings.TrimPrefix(c.Domain, ".") == jwHost
-		})
-		renewJar := newJar(keep)
-		if renewJar.value("TGC") != "" {
-			s.Jar = renewJar
-			if r, _, err := s.request(ctx, loginURL, nil, false); err == nil && isRedirect(r.StatusCode) {
-				if loc, locErr := r.Location(); locErr == nil && trusted(loc) && loc.Hostname() == jwHost && loc.Query().Get("ticket") != "" {
-					if consumeErr := s.consume(ctx, loc.String()); consumeErr == nil {
-						return s.saveCookies()
-					} else if errors.Is(consumeErr, context.Canceled) {
-						return consumeErr
-					}
-				}
-			} else if errors.Is(err, context.Canceled) {
-				return err
-			}
-		}
+func (s *session) renew(ctx context.Context) (bool, error) {
+	if s.jar().value("TGC") == "" {
+		return false, nil
 	}
+	keep := slices.DeleteFunc(s.jar().snapshot(), func(c cookie) bool {
+		return strings.TrimPrefix(c.Domain, ".") == jwHost
+	})
+	renewJar := newJar(keep)
+	if renewJar.value("TGC") == "" {
+		return false, nil
+	}
+	s.Jar = renewJar
+	r, _, err := s.request(ctx, loginURL, nil, false)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return false, err
+		}
+		return false, nil
+	}
+	if !isRedirect(r.StatusCode) {
+		return false, nil
+	}
+	loc, locErr := r.Location()
+	if locErr != nil || !trusted(loc) || loc.Hostname() != jwHost || loc.Query().Get("ticket") == "" {
+		return false, nil
+	}
+	if consumeErr := s.consume(ctx, loc.String()); consumeErr != nil {
+		if errors.Is(consumeErr, context.Canceled) {
+			return false, consumeErr
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+func (s *session) passwordLogin(ctx context.Context, c config) error {
 	s.Jar = newJar(nil)
 	r, _, err := s.request(ctx, loginURL, nil, false)
 	if err != nil {
@@ -328,7 +347,18 @@ func (s *session) login(ctx context.Context, c config) error {
 		}
 		return fmt.Errorf("SSO 登录失败 (code=%d)", reply.Code)
 	}
-	if err = s.consume(ctx, reply.Data.Service); err != nil {
+	return s.consume(ctx, reply.Data.Service)
+}
+
+func (s *session) login(ctx context.Context, c config) error {
+	renewed, err := s.renew(ctx)
+	if err != nil {
+		return err
+	}
+	if renewed {
+		return s.saveCookies()
+	}
+	if err = s.passwordLogin(ctx, c); err != nil {
 		return err
 	}
 	return s.saveCookies()
@@ -358,20 +388,75 @@ func (s *session) query(ctx context.Context, raw string, form url.Values) (apiRe
 	if !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") {
 		return p, expired
 	}
-	if json.Unmarshal(data, &p) != nil || p.Code != "0" {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&p); err != nil || p.Code != "0" {
+		return p, errors.New("成绩接口失败或响应无效")
+	}
+	var trailing any
+	if dec.Decode(&trailing) != io.EOF {
 		return p, errors.New("成绩接口失败或响应无效")
 	}
 	return p, nil
 }
 
-func text(v any) string {
-	if v == nil {
-		return ""
+func scalarText(v any) (string, bool) {
+	switch x := v.(type) {
+	case nil:
+		return "", true
+	case string:
+		return x, true
+	case json.Number:
+		return x.String(), true
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64), true
+	default:
+		return "", false
 	}
-	if n, ok := v.(float64); ok {
-		return strconv.FormatFloat(n, 'f', -1, 64)
+}
+
+func text(v any) string {
+	s, ok := scalarText(v)
+	if ok {
+		return s
 	}
 	return fmt.Sprint(v)
+}
+
+func parsePageRows(p apiReply) ([]grade, error) {
+	rows := p.Datas.Cxwdcj.Rows
+	if rows == nil {
+		return nil, errors.New("成绩接口缺少 rows")
+	}
+	grades := make([]grade, 0, len(rows))
+	for _, r := range rows {
+		if r == nil {
+			return nil, errors.New("成绩行无效")
+		}
+		term, okTerm := scalarText(r["XNXQDM"])
+		no, okNo := scalarText(r["KCH"])
+		name, okName := scalarText(r["KCM"])
+		credit, okCredit := scalarText(r["XF"])
+		id, okID := scalarText(r["WID"])
+		rawScore, hasScore := r["XSZCJ"]
+		score, okScore := scalarText(rawScore)
+		if !okTerm || !okNo || !okName || !okCredit || !okID || !hasScore || rawScore == nil || !okScore || strings.TrimSpace(score) == "" {
+			return nil, errors.New("成绩行缺少有效成绩字段或格式异常")
+		}
+		if strings.TrimSpace(no) == "" && strings.TrimSpace(id) == "" && strings.TrimSpace(name) == "" {
+			return nil, errors.New("成绩行缺少课程标识")
+		}
+		g := grade{
+			Term: term, No: no, Name: name,
+			Score: score, Credit: credit, ID: id,
+			Items: truth(r["FXCJ"]),
+		}
+		if g.Name == "" {
+			g.Name = "未知课程"
+		}
+		grades = append(grades, g)
+	}
+	return grades, nil
 }
 
 func (s *session) pages(ctx context.Context) ([]grade, error) {
@@ -382,27 +467,16 @@ func (s *session) pages(ctx context.Context) ([]grade, error) {
 		if err != nil {
 			return nil, err
 		}
-		rows := p.Datas.Cxwdcj.Rows
-		if rows == nil {
-			return nil, errors.New("成绩接口缺少 rows")
+		pageGrades, err := parsePageRows(p)
+		if err != nil {
+			return nil, err
 		}
-		var signature [][4]string
-		for _, r := range rows {
-			if r == nil {
-				return nil, errors.New("成绩行无效")
-			}
-			g := grade{
-				Term: text(r["XNXQDM"]), No: text(r["KCH"]), Name: text(r["KCM"]),
-				Score: text(r["XSZCJ"]), Credit: text(r["XF"]), ID: text(r["WID"]),
-				Items: truth(r["FXCJ"]),
-			}
-			if g.Name == "" {
-				g.Name = "未知课程"
-			}
+		signature := make([][4]string, 0, len(pageGrades))
+		for _, g := range pageGrades {
 			signature = append(signature, [4]string{g.ID, g.No, g.Term, g.Score})
-			grades = append(grades, g)
 		}
-		if len(rows) < 200 {
+		grades = append(grades, pageGrades...)
+		if len(pageGrades) < 200 {
 			return grades, nil
 		}
 		key, _ := json.Marshal(signature)
@@ -475,12 +549,35 @@ func (s *session) fetch(ctx context.Context, c config) ([]grade, error) {
 			return gs, err
 		}
 	}
-	if err = s.login(ctx, c); err != nil {
+	renewed, err := s.renew(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if renewed {
+		gs, err := s.pages(ctx)
+		if err == nil {
+			if saveErr := s.saveCookies(); saveErr != nil {
+				s.app.logf("保存更新后的 Cookie 失败: %v", saveErr)
+			}
+			return gs, nil
+		}
+		if !errors.Is(err, expired) {
+			return gs, err
+		}
+		// TGC renewal produced a session that still cannot query grades; drop stale cookies and fall back once to full login when credentials are present.
+		_ = os.Remove(s.app.path(cookieFile))
+		if c.JWXT.Username == "" || c.JWXT.Password == "" {
+			return nil, fmt.Errorf("重新登录后%w", expired)
+		}
+	}
+	if err = s.passwordLogin(ctx, c); err != nil {
 		return nil, err
 	}
 	gs, err := s.pages(ctx)
 	if err == nil {
-		s.persistRefreshedCookies()
+		if saveErr := s.saveCookies(); saveErr != nil {
+			s.app.logf("保存更新后的 Cookie 失败: %v", saveErr)
+		}
 		return gs, nil
 	}
 	if errors.Is(err, expired) {

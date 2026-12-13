@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,14 +21,89 @@ import (
 )
 
 const (
-	configFile = "config.json"
-	cacheFile  = "grades_cache.json"
-	cookieFile = "cookies.json"
-	statusFile = "status.json"
-	caFile     = "ca_intermediates.pem"
-	logFile    = "grade_monitor.log"
-	lockFile   = ".grade_monitor.lock"
+	configFile   = "config.json"
+	cacheFile    = "grades_cache.json"
+	cookieFile   = "cookies.json"
+	statusFile   = "status.json"
+	progressFile = ".push_progress.json"
+	accountsDir  = ".accounts"
+	caFile       = "ca_intermediates.pem"
+	logFile      = "grade_monitor.log"
+	lockFile     = ".grade_monitor.lock"
 )
+
+var accountFiles = []string{cookieFile, cacheFile, statusFile, progressFile}
+
+func accountID(username string) string {
+	u := strings.TrimSpace(username)
+	if u == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("find-score:account:" + u))
+	return hex.EncodeToString(sum[:16])
+}
+
+func (a *app) currentAccountOwner() string {
+	if data, err := os.ReadFile(filepath.Join(a.path(accountsDir), ".current")); err == nil {
+		if id := strings.TrimSpace(string(data)); id != "" {
+			return id
+		}
+	}
+	if st, exists, err := a.readStatus(); err == nil && exists && st.Account != "" {
+		return st.Account
+	}
+	return ""
+}
+
+func (a *app) setAccountOwner(id string) error {
+	if id == "" {
+		return nil
+	}
+	dir := a.path(accountsDir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	return atomicWrite(filepath.Join(dir, ".current"), []byte(id+"\n"))
+}
+
+func (a *app) switchAccount(username string) (bool, error) {
+	want := accountID(username)
+	if want == "" {
+		return false, nil
+	}
+	owner := a.currentAccountOwner()
+	if owner == "" || owner == want {
+		return false, nil
+	}
+	archiveDir := filepath.Join(a.path(accountsDir), owner)
+	if err := os.MkdirAll(archiveDir, 0700); err != nil {
+		return false, err
+	}
+	for _, name := range accountFiles {
+		src := a.path(name)
+		dst := filepath.Join(archiveDir, name)
+		if info, err := os.Stat(src); err == nil && !info.IsDir() {
+			if err := os.Rename(src, dst); err != nil {
+				return false, err
+			}
+		} else if os.IsNotExist(err) {
+			_ = os.Remove(dst)
+		}
+	}
+	targetDir := filepath.Join(a.path(accountsDir), want)
+	for _, name := range accountFiles {
+		src := filepath.Join(targetDir, name)
+		if info, err := os.Stat(src); err == nil && !info.IsDir() {
+			if err := os.Rename(src, a.path(name)); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := a.setAccountOwner(want); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 type app struct {
 	dir          string

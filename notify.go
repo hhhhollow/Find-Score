@@ -59,7 +59,7 @@ func (a *app) deliver(ctx context.Context, raw string, payload map[string]any) e
 		r, err := client.Do(req)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
-				return err
+				return context.Canceled
 			}
 			lastErr = errors.New(safeNetErr(err))
 			if isPermanentTLSErr(err) {
@@ -78,6 +78,9 @@ func (a *app) deliver(ctx context.Context, raw string, payload map[string]any) e
 		}
 		if r.StatusCode/100 == 2 {
 			if readErr != nil {
+				if errors.Is(readErr, context.Canceled) {
+					return context.Canceled
+				}
 				lastErr = errors.New(safeNetErr(readErr))
 				continue
 			}
