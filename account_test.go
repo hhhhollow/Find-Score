@@ -178,4 +178,67 @@ func TestArchiveConflictPreservesCurrentAccount(t *testing.T) {
 	if got, err := os.ReadFile(a.path(cookieFile)); err != nil || string(got) != string(raw) {
 		t.Fatal("current cookie changed", err)
 	}
+
+	// Non-regular file in target archive must also fail before archiving the current account.
+	if err := os.Remove(filepath.Join(target, statusFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(target, cookieFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.switchAccount(t.Context(), "B", false); err == nil {
+		t.Fatal("archived current account despite invalid target file")
+	}
+	if got, err := a.currentAccountOwner(); err != nil || got != accountID("A") {
+		t.Fatalf("owner changed on invalid target file: %q (%v)", got, err)
+	}
+	if got, err := os.ReadFile(a.path(cookieFile)); err != nil || string(got) != string(raw) {
+		t.Fatal("current cookie moved on invalid target file", err)
+	}
+}
+
+func TestLegacyPreflightAndCookieImportPreserveOwner(t *testing.T) {
+	t.Parallel()
+	// Failed unassigned preflight must not mutate .accounts/.current to unassigned.
+	a, _, _ := newTestApp(t)
+	if err := atomicWrite(a.path(cacheFile), []byte(`{"T|CS":"80"}`)); err != nil {
+		t.Fatal(err)
+	}
+	unassignedDir := filepath.Join(a.path(accountsDir), unassigned)
+	if err := os.MkdirAll(unassignedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(filepath.Join(unassignedDir, cacheFile), []byte(`{"T|OLD":"70"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.switchAccount(t.Context(), "A", false); err == nil {
+		t.Fatal("expected unassigned conflict error")
+	}
+	if _, err := os.Stat(filepath.Join(a.path(accountsDir), ".current")); !os.IsNotExist(err) {
+		t.Fatalf("failed preflight wrote .current: %v", err)
+	}
+
+	// Running cookie -i on a legacy directory with a valid matching old cookie preserves history.
+	a2, _, _ := newTestApp(t)
+	for name, data := range map[string]string{
+		configFile: `{"jwxt":{"username":"A","password":"pw"},"bark":{"key":"k"}}`,
+		cookieFile: `{"_WEU":"old-valid"}`,
+		cacheFile:  `{"T|CS":"85"}`,
+	} {
+		if err := atomicWrite(a2.path(name), []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a2.schoolClient = func(cs []cookie) *session {
+		return &session{app: a2, Client: &http.Client{Jar: newJar(cs), Transport: transport(func(r *http.Request) (*http.Response, error) {
+			return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"XH":"A","XNXQDM":"T","KCH":"CS","XSZCJ":"85"}]}}}`), nil
+		})}}
+	}
+	a2.stdin = strings.NewReader("_WEU=fresh")
+	if err := a2.run(t.Context(), []string{"cookie", "-i"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(a2.path(cacheFile)); err != nil || string(got) != `{"T|CS":"85"}` {
+		t.Fatalf("cookie -i quarantined verified legacy cache: %q (%v)", string(got), err)
+	}
 }

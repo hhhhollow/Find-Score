@@ -385,13 +385,22 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 	maps.Copy(next, old)
 	var added, changed []string
 	migrated := false
-	for i, k := range keys(gs, old) {
+	assigned := keys(gs, old)
+	taken := make(map[string]bool, len(assigned))
+	for _, k := range assigned {
+		taken[k] = true
+	}
+	for i, k := range assigned {
 		g := gs[i]
 		score, ok := old[k]
 		if id := strings.TrimSpace(g.ID); ok && id != "" && strings.TrimSpace(g.No) != "" && k == g.baseKey() {
-			delete(next, k)
-			k += "|" + id
-			migrated = true
+			target := k + "|" + id
+			if _, exists := next[target]; !exists && !taken[target] {
+				delete(next, k)
+				k = target
+				taken[target] = true
+				migrated = true
+			}
 		}
 		if old != nil && ok && scoresEqual(score, g.Score) {
 			next[k] = score

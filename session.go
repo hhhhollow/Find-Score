@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -52,7 +53,15 @@ func isPermanentTLSErr(err error) bool {
 	var invalid x509.CertificateInvalidError
 	var hostErr x509.HostnameError
 	var sysErr x509.SystemRootsError
-	return errors.As(err, &unknown) || errors.As(err, &invalid) || errors.As(err, &hostErr) || errors.As(err, &sysErr)
+	var verifyErr *tls.CertificateVerificationError
+	if errors.As(err, &unknown) || errors.As(err, &invalid) || errors.As(err, &hostErr) || errors.As(err, &sysErr) || errors.As(err, &verifyErr) {
+		return true
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return err != nil && strings.HasPrefix(err.Error(), "x509: ")
 }
 
 func safeNetErr(err error) string {
@@ -247,7 +256,7 @@ func (s *session) consume(ctx context.Context, target string) error {
 	if err != nil {
 		return err
 	}
-	if r.StatusCode/100 != 2 || r.Request.URL.Hostname() != jwHost {
+	if r.StatusCode/100 != 2 || !strings.EqualFold(r.Request.URL.Hostname(), jwHost) {
 		return errors.New("SSO 未跳转至教务系统")
 	}
 	r, _, err = s.request(ctx, appURL+"/*default/index.do?THEME=indigo&forceApp=cjzhcxapp", nil, false)
@@ -269,7 +278,13 @@ func (s *session) saveCookies() error {
 }
 
 func (s *session) renew(ctx context.Context) (bool, error) {
-	if s.jar().value("TGC") == "" {
+	login, _ := url.Parse(loginURL)
+	hasTGC := func(j *jar) bool {
+		return slices.ContainsFunc(j.Cookies(login), func(c *http.Cookie) bool {
+			return c.Name == "TGC" && c.Value != ""
+		})
+	}
+	if !hasTGC(s.jar()) {
 		return false, nil
 	}
 	keep := slices.DeleteFunc(s.jar().snapshot(), func(c cookie) bool {
@@ -277,22 +292,19 @@ func (s *session) renew(ctx context.Context) (bool, error) {
 		return d != "sso.bistu.edu.cn" && !strings.HasSuffix("sso.bistu.edu.cn", "."+d)
 	})
 	renewJar := newJar(keep)
-	if renewJar.value("TGC") == "" {
+	if !hasTGC(renewJar) {
 		return false, nil
 	}
 	s.Jar = renewJar
 	r, _, err := s.request(ctx, loginURL, nil, false)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return false, err
-		}
-		return false, nil
+		return false, err
 	}
 	if !isRedirect(r.StatusCode) {
 		return false, nil
 	}
 	loc, locErr := r.Location()
-	if locErr != nil || !trusted(loc) || loc.Hostname() != jwHost || loc.Query().Get("ticket") == "" {
+	if locErr != nil || !trusted(loc) || !strings.EqualFold(loc.Hostname(), jwHost) || loc.Query().Get("ticket") == "" {
 		return false, nil
 	}
 	if consumeErr := s.consume(ctx, loc.String()); consumeErr != nil {

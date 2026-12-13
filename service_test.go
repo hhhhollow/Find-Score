@@ -126,3 +126,76 @@ func TestServiceLifecycle(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceRestoreEdgeCases(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"probe-always-denied", "async-cancel", "missing-old-bootstrap-failed"} {
+		t.Run(mode, func(t *testing.T) {
+			a, _, _ := newTestApp(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if err := atomicWrite(a.path(configFile), []byte(`{"jwxt":{"username":"test","password":"test"},"bark":{"key":"test"}}`)); err != nil {
+				t.Fatal(err)
+			}
+			path := a.path("job.plist")
+			old := plist(a.exe, a.dir, 5)
+			if mode != "missing-old-bootstrap-failed" {
+				if err := atomicWrite(path, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			loaded := true
+			probes, bootstraps := 0, 0
+			ctl := launchControl{
+				print: func(ctx context.Context, target string) ([]byte, bool, error) {
+					probes++
+					if mode == "probe-always-denied" && probes >= 2 {
+						return nil, false, errors.New("denied")
+					}
+					if mode == "async-cancel" && probes == 3 {
+						loaded = false
+					}
+					return nil, loaded, ctx.Err()
+				},
+				run: func(ctx context.Context, args ...string) error {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					switch args[0] {
+					case "bootout":
+						if mode == "async-cancel" {
+							cancel()
+							return nil
+						}
+						loaded = false
+					case "bootstrap":
+						bootstraps++
+						if mode == "missing-old-bootstrap-failed" {
+							return errors.New("bootstrap failed")
+						}
+						loaded = true
+					}
+					return nil
+				},
+			}
+			err := a.manageService(ctx, "restart", path, "gui/test", ctl)
+			if err == nil {
+				t.Fatal("expected failure")
+			}
+			switch mode {
+			case "probe-always-denied":
+				if bootstraps != 0 {
+					t.Fatalf("bootstrapped despite persistent probe failure: %d", bootstraps)
+				}
+			case "async-cancel":
+				if !loaded || bootstraps != 1 {
+					t.Fatalf("did not wait for async bootout and restore: loaded=%t bootstraps=%d err=%v", loaded, bootstraps, err)
+				}
+			case "missing-old-bootstrap-failed":
+				if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+					t.Fatalf("failed new plist leaked on disk: %v", statErr)
+				}
+			}
+		})
+	}
+}

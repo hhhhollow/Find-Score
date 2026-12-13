@@ -493,6 +493,11 @@ func TestLaunchSummaryAndServiceStatus(t *testing.T) {
 	active count = 0
 	type = LaunchAgent
 	state = not running
+	inherited environment = {
+		BASH_FUNC_test%% => () {
+			echo ok
+		}
+	}
 	runs = 276
 	last exit code = 0
 

@@ -13,7 +13,9 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -134,6 +136,22 @@ func fetchIssuer(ctx context.Context, raw string) []*x509.Certificate {
 	return certificates(data)
 }
 
+func missingAuthority(err error, leaf *x509.Certificate) bool {
+	var unknown x509.UnknownAuthorityError
+	if errors.As(err, &unknown) {
+		return true
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return false
+	}
+	var invalid x509.CertificateInvalidError
+	var hostErr x509.HostnameError
+	var sysErr x509.SystemRootsError
+	// macOS SecTrustEvaluateWithError returns a plain "x509: ..." error when an intermediate is missing.
+	return runtime.GOOS == "darwin" && !errors.As(err, &invalid) && !errors.As(err, &hostErr) && !errors.As(err, &sysErr) && strings.HasPrefix(err.Error(), "x509: ")
+}
+
 func verifyChain(state tls.ConnectionState, roots *x509.CertPool, caPath string, fetch func(context.Context, string) []*x509.Certificate) error {
 	if state.ServerName == "" || len(state.PeerCertificates) == 0 {
 		return errors.New("缺少 TLS 主机名或证书")
@@ -153,8 +171,7 @@ func verifyChain(state tls.ConnectionState, roots *x509.CertPool, caPath string,
 	if err == nil {
 		return nil
 	}
-	var unknown x509.UnknownAuthorityError
-	if !errors.As(err, &unknown) {
+	if !missingAuthority(err, leaf) {
 		return err
 	}
 	var cached []*x509.Certificate
@@ -173,7 +190,7 @@ func verifyChain(state tls.ConnectionState, roots *x509.CertPool, caPath string,
 				if err == nil {
 					return nil
 				}
-				if !errors.As(err, &unknown) {
+				if !missingAuthority(err, leaf) {
 					return err
 				}
 			}
@@ -243,7 +260,7 @@ func verifyChain(state tls.ConnectionState, roots *x509.CertPool, caPath string,
 			return nil
 		}
 		err = verifyErr
-		if !errors.As(err, &unknown) {
+		if !missingAuthority(err, leaf) {
 			return err
 		}
 		frontier = next

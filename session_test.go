@@ -706,3 +706,73 @@ func TestTGCOnlySentToSSO(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotedCookiesAndRenewGuards(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{
+		`Cookie: _WEU=ok; route="12345"`,
+		`[{"name":"_WEU","value":"ok"},{"name":"route","value":"\"12345\""}]`,
+		`{"_WEU":"ok","route":"\"12345\""}`,
+	} {
+		cs, err := parseCookies(raw, true)
+		if err != nil || len(cs) != 2 {
+			t.Fatalf("quoted cookie rejected (%s): %v", raw, err)
+		}
+		j := newJar(cs)
+		data, _ := json.Marshal(j.snapshot())
+		reloaded, err := parseCookies(string(data), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, _ := url.Parse(listURL)
+		var route *http.Cookie
+		for _, c := range newJar(reloaded).Cookies(u) {
+			if c.Name == "route" {
+				route = c
+			}
+		}
+		if route == nil || route.Value != "12345" || !route.Quoted {
+			t.Fatalf("quoted cookie lost on reload: %+v", route)
+		}
+	}
+	if _, err := parseCookies(`route="a"b"`, true); err == nil {
+		t.Fatal("accepted inner quote in cookie value")
+	}
+
+	// Empty TGC on another host must not hide a valid SSO TGC during renew.
+	a, _, _ := newTestApp(t)
+	s := a.newSession([]cookie{
+		{Name: "TGC", Value: "valid", Domain: ssoDomain, Path: "/", Secure: true},
+		{Name: "TGC", Value: "", Domain: jwHost, Path: "/", Secure: true},
+	})
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/login":
+			if ck, err := r.Cookie("TGC"); err != nil || ck.Value != "valid" {
+				t.Fatalf("missing SSO TGC: %v", err)
+			}
+			res := response(r, 302, "")
+			res.Header.Set("Location", "https://JWXT.BISTU.EDU.CN/cas?ticket=ok")
+			return res, nil
+		case "/cas", "/jwapp/sys/cjzhcxapp/*default/index.do":
+			return response(r, 200, ""), nil
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+			return nil, nil
+		}
+	})
+	if ok, err := s.renew(t.Context()); err != nil || !ok {
+		t.Fatalf("renew failed with shadowed TGC / uppercase host: ok=%t err=%v", ok, err)
+	}
+
+	// Permanent network/TLS error during renew must propagate instead of retrying loginURL via passwordLogin.
+	loginHits := 0
+	s2 := a.newSession([]cookie{{Name: "TGC", Value: "valid", Domain: ssoDomain, Path: "/", Secure: true}})
+	s2.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		loginHits++
+		return nil, &url.Error{Op: "Get", URL: r.URL.String(), Err: x509.UnknownAuthorityError{}}
+	})
+	if _, err := s2.renew(t.Context()); err == nil || loginHits != 1 {
+		t.Fatalf("renew swallowed permanent TLS error: err=%v hits=%d", err, loginHits)
+	}
+}

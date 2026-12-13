@@ -97,7 +97,7 @@ func (a *app) setAccountOwner(id string) error {
 
 // A missing source can mean that a previous process already moved it.
 // Never delete the destination in that case, or overwrite a second copy.
-func moveAccountFiles(from, to string) error {
+func planAccountMove(from, to string) ([]string, error) {
 	var pending []string
 	for _, name := range accountFiles {
 		src := filepath.Join(from, name)
@@ -106,18 +106,28 @@ func moveAccountFiles(from, to string) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("账号数据文件无效: %s", src)
+			return nil, fmt.Errorf("账号数据文件无效: %s", src)
 		}
-		dst := filepath.Join(to, name)
-		if _, err := os.Lstat(dst); err == nil {
-			return fmt.Errorf("账号数据存在两份，已保留原文件: %s 和 %s", src, dst)
-		} else if !os.IsNotExist(err) {
-			return err
+		if to != "" {
+			dst := filepath.Join(to, name)
+			if _, err := os.Lstat(dst); err == nil {
+				return nil, fmt.Errorf("账号数据存在两份，已保留原文件: %s 和 %s", src, dst)
+			} else if !os.IsNotExist(err) {
+				return nil, err
+			}
 		}
 		pending = append(pending, name)
+	}
+	return pending, nil
+}
+
+func moveAccountFiles(from, to string) error {
+	pending, err := planAccountMove(from, to)
+	if err != nil {
+		return err
 	}
 	for _, name := range pending {
 		if err := os.Rename(filepath.Join(from, name), filepath.Join(to, name)); err != nil {
@@ -197,6 +207,9 @@ func (a *app) switchAccount(ctx context.Context, username string, verifyLegacy b
 	if _, err := statusOwner(target, want); err != nil {
 		return err
 	}
+	if _, err := planAccountMove(target, ""); err != nil {
+		return err
+	}
 	if owner == "" {
 		history, err := a.hasAccountHistory()
 		if err != nil {
@@ -212,7 +225,6 @@ func (a *app) switchAccount(ctx context.Context, username string, verifyLegacy b
 			}
 			if !verified {
 				owner = unassigned
-				a.logf("无法确认旧数据归属，将保留至 .accounts/unassigned 并重新建立基线")
 			}
 		}
 	}
@@ -221,17 +233,34 @@ func (a *app) switchAccount(ctx context.Context, username string, verifyLegacy b
 		if err := checkAccountDir(archive); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(archive, 0700); err != nil {
+		pending, err := planAccountMove(a.dir, archive)
+		if err != nil {
 			return err
 		}
-		// Persist even a status-derived identity before moving status.json.
-		if err := a.setAccountOwner(owner); err != nil {
-			return err
+		if len(pending) > 0 {
+			if err := os.MkdirAll(archive, 0700); err != nil {
+				return err
+			}
+			// Persist even a status-derived identity before moving status.json.
+			if err := a.setAccountOwner(owner); err != nil {
+				return err
+			}
+			for _, name := range pending {
+				if err := os.Rename(filepath.Join(a.dir, name), filepath.Join(archive, name)); err != nil {
+					return err
+				}
+			}
+			if owner == unassigned {
+				const msg = "无法确认旧数据归属，将保留至 .accounts/unassigned 并重新建立基线"
+				if a.logger != nil {
+					a.logf(msg)
+				} else if a.stderr != nil {
+					fmt.Fprintln(a.stderr, "⚠️", msg)
+				}
+			} else {
+				a.logf("已隔离原账号数据")
+			}
 		}
-		if err := moveAccountFiles(a.dir, archive); err != nil {
-			return err
-		}
-		a.logf("已隔离原账号数据")
 	}
 	_, markerErr := os.Stat(filepath.Join(dir, ".current"))
 	if markerErr != nil && !os.IsNotExist(markerErr) {

@@ -44,6 +44,7 @@ func trusted(u *url.URL) bool {
 type cookie struct {
 	Name    string `json:"name"`
 	Value   string `json:"value"`
+	Quoted  bool   `json:"quoted,omitempty"`
 	Domain  string `json:"domain"`
 	Path    string `json:"path"`
 	Secure  bool   `json:"secure"`
@@ -141,9 +142,19 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 				}
 				continue
 			}
+			var quoted bool
+			if v, ok := obj["quoted"]; ok && string(v) != "null" {
+				if json.Unmarshal(v, &quoted) != nil {
+					if importing {
+						return nil, errCookie
+					}
+					continue
+				}
+			}
 			entries = append(entries, cookie{
 				Name:    fields["name"],
 				Value:   fields["value"],
+				Quoted:  quoted,
 				Domain:  fields["domain"],
 				Path:    fields["path"],
 				Secure:  true,
@@ -184,6 +195,10 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 	for _, c := range entries {
 		c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
 		c.Name = strings.TrimSpace(c.Name)
+		if !c.Quoted && len(c.Value) >= 2 && c.Value[0] == '"' && c.Value[len(c.Value)-1] == '"' {
+			c.Value = c.Value[1 : len(c.Value)-1]
+			c.Quoted = true
+		}
 		if c.Path == "" {
 			c.Path = "/"
 		}
@@ -205,7 +220,7 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 }
 
 func (c cookie) valid() error {
-	return (&http.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, Secure: true}).Valid()
+	return (&http.Cookie{Name: c.Name, Value: c.Value, Quoted: c.Quoted, Domain: c.Domain, Path: c.Path, Secure: true}).Valid()
 }
 
 func (c cookie) forJar() *http.Cookie {
@@ -213,7 +228,7 @@ func (c cookie) forJar() *http.Cookie {
 	if strings.HasPrefix(c.Domain, ".") {
 		domain = c.Domain
 	}
-	hc := &http.Cookie{Name: c.Name, Value: c.Value, Domain: domain, Path: c.Path, Secure: true}
+	hc := &http.Cookie{Name: c.Name, Value: c.Value, Quoted: c.Quoted, Domain: domain, Path: c.Path, Secure: true}
 	if t, ok := c.expiry(); ok {
 		hc.Expires = t
 	}
@@ -312,7 +327,7 @@ func (j *jar) SetCookies(u *url.URL, cs []*http.Cookie) {
 		if !cc.Expires.IsZero() {
 			exp = cc.Expires.UTC().Format(time.RFC3339Nano)
 		}
-		next := cookie{Name: cc.Name, Value: cc.Value, Domain: storedDomain, Path: path, Secure: true, Expires: exp}
+		next := cookie{Name: cc.Name, Value: cc.Value, Quoted: cc.Quoted, Domain: storedDomain, Path: path, Secure: true, Expires: exp}
 		if idx >= 0 {
 			if j.entries[idx] != next {
 				j.entries[idx] = next
@@ -601,7 +616,7 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 	if !slices.ContainsFunc(s.jar().Cookies(list), func(c *http.Cookie) bool { return c.Value != "" }) {
 		return errors.New("Cookie 校验失败，未保留有效教务会话，未覆盖本地文件")
 	}
-	if err := a.switchAccount(ctx, user, false); err != nil {
+	if err := a.switchAccount(ctx, user, true); err != nil {
 		return err
 	}
 	if err = saveJSON(path, saved); err == nil {

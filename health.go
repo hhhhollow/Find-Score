@@ -219,6 +219,7 @@ func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 	}
 	st, err := a.loadStatusForCheck()
 	if err != nil {
+		a.logError(err)
 		return err
 	}
 	s := a.newSession(nil)

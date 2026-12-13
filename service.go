@@ -41,7 +41,10 @@ func plist(exe, dir string, minutes int) []byte {
 `, label, xmlEscape(exe), xmlEscape(dir), minutes*60)
 }
 
-var unloaded = errors.New("后台任务未加载")
+var (
+	unloaded      = errors.New("后台任务未加载")
+	unloadTimeout = errors.New("等待后台任务卸载超时，已保留任务定义")
+)
 
 func launch(ctx context.Context, args ...string) error {
 	if err := ctx.Err(); err != nil {
@@ -85,28 +88,19 @@ func launchPrint(ctx context.Context, target string) ([]byte, bool, error) {
 func launchTopLevel(info []byte) ([]string, string) {
 	var lines []string
 	var program string
-	depth := 0
 	for _, raw := range strings.Split(string(info), "\n") {
 		raw = strings.TrimRight(raw, "\r")
-		line := strings.TrimSpace(raw)
-		if line == "" {
+		if !strings.HasPrefix(raw, "\t") || strings.HasPrefix(raw, "\t\t") || strings.HasPrefix(raw, "\t ") {
 			continue
 		}
-		if strings.HasPrefix(line, "}") {
-			if depth > 0 {
-				depth--
-			}
+		body := raw[1:]
+		if strings.HasPrefix(body, "program =") {
+			program = strings.TrimPrefix(body[len("program ="):], " ")
 			continue
 		}
-		if depth == 1 {
-			if strings.HasPrefix(line, "state =") || strings.HasPrefix(line, "runs =") || strings.HasPrefix(line, "last exit code =") {
-				lines = append(lines, line)
-			} else if idx := strings.Index(raw, "program ="); idx >= 0 && strings.TrimSpace(raw[:idx]) == "" {
-				program = strings.TrimPrefix(raw[idx+len("program ="):], " ")
-			}
-		}
-		if strings.HasSuffix(line, "{") {
-			depth++
+		line := strings.TrimSpace(body)
+		if strings.HasPrefix(line, "state =") || strings.HasPrefix(line, "runs =") || strings.HasPrefix(line, "last exit code =") {
+			lines = append(lines, line)
 		}
 	}
 	return lines, program
@@ -195,7 +189,7 @@ func (ctl launchControl) waitUnloaded(ctx context.Context, target string) error 
 			return ctx.Err()
 		}
 	}
-	return errors.New("等待后台任务卸载超时，已保留任务定义")
+	return unloadTimeout
 }
 
 func (ctl launchControl) bootstrap(ctx context.Context, domain, target, path string) error {
@@ -289,13 +283,13 @@ func (a *app) manageService(ctx context.Context, action, path, domain string, ct
 	installed := false
 	restore := func(cause error) error {
 		if !hadOld {
-			if loaded {
-				return fmt.Errorf("%w（原定义文件缺失，无法自动恢复，请检查 find-score status）", cause)
-			}
 			if installed {
 				if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
 					return fmt.Errorf("%w（清理新定义文件失败: %v）", cause, removeErr)
 				}
+			}
+			if loaded {
+				return fmt.Errorf("%w（原定义文件缺失，无法自动恢复，请检查 find-score status）", cause)
 			}
 			return cause
 		}
@@ -311,8 +305,11 @@ func (a *app) manageService(ctx context.Context, action, path, domain string, ct
 		restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if !installed {
-			if _, still, err := ctl.print(restoreCtx, target); err == nil && still {
-				return fmt.Errorf("%w（原后台任务仍在加载列表中，请检查 find-score status）", cause)
+			if err := ctl.waitUnloaded(restoreCtx, target); err != nil {
+				if errors.Is(err, unloadTimeout) {
+					return fmt.Errorf("%w（原后台任务仍在加载列表中，请检查 find-score status）", cause)
+				}
+				return fmt.Errorf("%w（无法确认原后台任务状态，请检查 find-score status）", cause)
 			}
 		}
 		if bootErr := ctl.bootstrap(restoreCtx, domain, target, path); bootErr != nil {

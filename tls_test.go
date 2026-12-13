@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net/netip"
 	"net/url"
@@ -163,5 +166,54 @@ func TestVerifyChain(t *testing.T) {
 	}
 	if err := verifyChain(state, pool, partialPath, partialFetch); err != nil {
 		t.Fatalf("partial cached intermediate did not participate in upward AIA lookup: %v", err)
+	}
+}
+
+func TestSystemVerifyAttemptsAIAAndTLSErrorClassification(t *testing.T) {
+	t.Parallel()
+	// Verify with roots=nil (real system verifier on macOS/Linux) so missing intermediates still trigger AIA.
+	k1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	t1 := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "root"}, IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	d1, _ := x509.CreateCertificate(rand.Reader, t1, t1, &k1.PublicKey, k1)
+	c1, _ := x509.ParseCertificate(d1)
+
+	k2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	t2 := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "inter"}, IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	d2, _ := x509.CreateCertificate(rand.Reader, t2, c1, &k2.PublicKey, k1)
+	c2, _ := x509.ParseCertificate(d2)
+
+	k3, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	t3 := &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: jwHost}, DNSNames: []string{jwHost}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IssuingCertificateURL: []string{"http://issuer.test/inter"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	d3, _ := x509.CreateCertificate(rand.Reader, t3, c2, &k3.PublicKey, k2)
+	leaf, _ := x509.ParseCertificate(d3)
+
+	calls := 0
+	err := verifyChain(tls.ConnectionState{ServerName: jwHost, PeerCertificates: []*x509.Certificate{leaf}}, nil, "", func(_ context.Context, _ string) []*x509.Certificate {
+		calls++
+		return []*x509.Certificate{c2}
+	})
+	if err == nil || calls != 1 {
+		t.Fatalf("expected system verifier to attempt AIA once and fail untrusted root, got err=%v calls=%d", err, calls)
+	}
+	if !isPermanentTLSErr(err) || safeNetErr(err) != "TLS 证书校验失败" {
+		t.Fatalf("system TLS error not classified as permanent: err=%v safe=%q", err, safeNetErr(err))
+	}
+
+	// Expired leaf must not trigger AIA fetch.
+	tExp := *t3
+	tExp.NotBefore, tExp.NotAfter = time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+	dExp, _ := x509.CreateCertificate(rand.Reader, &tExp, c2, &k3.PublicKey, k2)
+	expLeaf, _ := x509.ParseCertificate(dExp)
+	expCalls := 0
+	if verifyChain(tls.ConnectionState{ServerName: jwHost, PeerCertificates: []*x509.Certificate{expLeaf}}, nil, "", func(context.Context, string) []*x509.Certificate {
+		expCalls++
+		return nil
+	}) == nil || expCalls != 0 {
+		t.Fatalf("expired leaf triggered AIA fetch: calls=%d", expCalls)
+	}
+
+	cve := &url.Error{Op: "Get", URL: "https://notify.test/SECRET", Err: &tls.CertificateVerificationError{Err: errors.New("x509: “notify.test” certificate is not trusted")}}
+	if !isPermanentTLSErr(cve) || safeNetErr(cve) != "TLS 证书校验失败" {
+		t.Fatalf("CertificateVerificationError misclassified: %q", safeNetErr(cve))
 	}
 }

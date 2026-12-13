@@ -265,6 +265,19 @@ func TestDuplicateKeys(t *testing.T) {
 	if got[0] != "T|1|a" || got[1] != "T|1|a#2" {
 		t.Fatal("repeated ID collision", got)
 	}
+	// Duplicate WIDs alongside a legacy bare key must not clobber each other during migration.
+	app, _, _ := newTestApp(t)
+	if err := saveJSON(app.path(cacheFile), map[string]string{"T|1": "55", "T|1|a": "80"}); err != nil {
+		t.Fatal(err)
+	}
+	s := app.newSession(nil)
+	dup := []grade{{Term: "T", No: "1", ID: "a", Score: "80"}, {Term: "T", No: "1", ID: "a", Score: "55"}}
+	send := func(context.Context, notification) error { return nil }
+	for range 2 {
+		if body, err := s.compare(t.Context(), config{}, dup, false, send); err != nil || !strings.Contains(body, "暂无新成绩") {
+			t.Fatalf("duplicate WID migration clobbered cache: body=%q err=%v", body, err)
+		}
+	}
 }
 
 func TestDetailsCancelStopsCompare(t *testing.T) {
