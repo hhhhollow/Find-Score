@@ -31,8 +31,9 @@ const (
 )
 
 var (
-	expired      = errors.New("教务系统会话已失效")
-	verification = errors.New("教务系统触发风控验证，请在浏览器登录后执行 find-score cookie -i")
+	expired         = errors.New("教务系统会话已失效")
+	accountMismatch = errors.New("当前会话学号与配置不匹配")
+	verification    = errors.New("教务系统触发风控验证，请在浏览器登录后执行 find-score cookie -i")
 )
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -266,7 +267,8 @@ func (s *session) renew(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	keep := slices.DeleteFunc(s.jar().snapshot(), func(c cookie) bool {
-		return strings.TrimPrefix(c.Domain, ".") == jwHost
+		d := strings.TrimPrefix(c.Domain, ".")
+		return d != "sso.bistu.edu.cn" && !strings.HasSuffix("sso.bistu.edu.cn", "."+d)
 	})
 	renewJar := newJar(keep)
 	if renewJar.value("TGC") == "" {
@@ -424,14 +426,28 @@ func text(v any) string {
 }
 
 func parsePageRows(p apiReply) ([]grade, error) {
+	return parsePageRowsForUser(p, "")
+}
+
+func parsePageRowsForUser(p apiReply, expectedUser string) ([]grade, error) {
 	rows := p.Datas.Cxwdcj.Rows
 	if rows == nil {
 		return nil, errors.New("成绩接口缺少 rows")
 	}
+	wantUser := strings.TrimSpace(expectedUser)
 	grades := make([]grade, 0, len(rows))
 	for _, r := range rows {
 		if r == nil {
 			return nil, errors.New("成绩行无效")
+		}
+		if rawUser, hasUser := r["XH"]; hasUser && rawUser != nil {
+			gotUser, okUser := scalarText(rawUser)
+			if !okUser {
+				return nil, errors.New("成绩行学号字段格式异常")
+			}
+			if gotUser = strings.TrimSpace(gotUser); gotUser != "" && wantUser != "" && gotUser != wantUser {
+				return nil, accountMismatch
+			}
 		}
 		term, okTerm := scalarText(r["XNXQDM"])
 		no, okNo := scalarText(r["KCH"])
@@ -460,6 +476,10 @@ func parsePageRows(p apiReply) ([]grade, error) {
 }
 
 func (s *session) pages(ctx context.Context) ([]grade, error) {
+	return s.pagesForUser(ctx, "")
+}
+
+func (s *session) pagesForUser(ctx context.Context, expectedUser string) ([]grade, error) {
 	var grades []grade
 	seen := map[string]bool{}
 	for page := 1; page <= 100; page++ {
@@ -467,7 +487,7 @@ func (s *session) pages(ctx context.Context) ([]grade, error) {
 		if err != nil {
 			return nil, err
 		}
-		pageGrades, err := parsePageRows(p)
+		pageGrades, err := parsePageRowsForUser(p, expectedUser)
 		if err != nil {
 			return nil, err
 		}
@@ -539,13 +559,18 @@ func (s *session) fetch(ctx context.Context, c config) ([]grade, error) {
 		}
 	}
 	s.Jar = newJar(cs)
+	user := c.JWXT.Username
 	if len(cs) > 0 {
-		gs, err := s.pages(ctx)
+		gs, err := s.pagesForUser(ctx, user)
 		if err == nil {
 			s.persistRefreshedCookies()
 			return gs, nil
 		}
-		if !errors.Is(err, expired) {
+		if errors.Is(err, accountMismatch) {
+			s.app.logf("本地会话属于其他学号，将清除并重新登录")
+			_ = os.Remove(s.app.path(cookieFile))
+			s.Jar = newJar(nil)
+		} else if !errors.Is(err, expired) {
 			return gs, err
 		}
 	}
@@ -554,26 +579,26 @@ func (s *session) fetch(ctx context.Context, c config) ([]grade, error) {
 		return nil, err
 	}
 	if renewed {
-		gs, err := s.pages(ctx)
+		gs, err := s.pagesForUser(ctx, user)
 		if err == nil {
 			if saveErr := s.saveCookies(); saveErr != nil {
 				s.app.logf("保存更新后的 Cookie 失败: %v", saveErr)
 			}
 			return gs, nil
 		}
-		if !errors.Is(err, expired) {
+		if !errors.Is(err, expired) && !errors.Is(err, accountMismatch) {
 			return gs, err
 		}
-		// TGC renewal produced a session that still cannot query grades; drop stale cookies and fall back once to full login when credentials are present.
+		// TGC renewal produced a session that cannot query grades for this user; drop stale cookies and fall back once to full login when credentials are present.
 		_ = os.Remove(s.app.path(cookieFile))
 		if c.JWXT.Username == "" || c.JWXT.Password == "" {
-			return nil, fmt.Errorf("重新登录后%w", expired)
+			return nil, fmt.Errorf("重新登录后%w", err)
 		}
 	}
 	if err = s.passwordLogin(ctx, c); err != nil {
 		return nil, err
 	}
-	gs, err := s.pages(ctx)
+	gs, err := s.pagesForUser(ctx, user)
 	if err == nil {
 		if saveErr := s.saveCookies(); saveErr != nil {
 			s.app.logf("保存更新后的 Cookie 失败: %v", saveErr)

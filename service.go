@@ -87,6 +87,7 @@ func launchTopLevel(info []byte) ([]string, string) {
 	var program string
 	depth := 0
 	for _, raw := range strings.Split(string(info), "\n") {
+		raw = strings.TrimRight(raw, "\r")
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
@@ -100,8 +101,8 @@ func launchTopLevel(info []byte) ([]string, string) {
 		if depth == 1 {
 			if strings.HasPrefix(line, "state =") || strings.HasPrefix(line, "runs =") || strings.HasPrefix(line, "last exit code =") {
 				lines = append(lines, line)
-			} else if rest, ok := strings.CutPrefix(line, "program ="); ok {
-				program = strings.TrimSpace(rest)
+			} else if idx := strings.Index(raw, "program ="); idx >= 0 && strings.TrimSpace(raw[:idx]) == "" {
+				program = strings.TrimPrefix(raw[idx+len("program ="):], " ")
 			}
 		}
 		if strings.HasSuffix(line, "{") {
@@ -205,7 +206,11 @@ func (a *app) service(ctx context.Context, action string) error {
 	if configErr != nil && action != "stop" && action != "status" {
 		return configErr
 	}
-	def := plist(a.exe, a.dir, c.Interval)
+	interval := c.Interval
+	if configErr != nil || interval <= 0 {
+		interval = defaultInterval
+	}
+	def := plist(a.exe, a.dir, interval)
 	if action == "render" {
 		_, err = a.stdout.Write(def)
 		return err
@@ -238,27 +243,6 @@ func (a *app) service(ctx context.Context, action string) error {
 		return oldReadErr
 	}
 	wasLoaded := loaded
-	if wasLoaded {
-		if err = launch(ctx, "bootout", target); err != nil {
-			return err
-		}
-		// launchctl bootout can finish tearing down asynchronously; wait briefly before re-bootstrapping.
-		for range 10 {
-			_, still, checkErr := launchPrint(ctx, target)
-			if checkErr != nil {
-				if errors.Is(checkErr, context.Canceled) {
-					return checkErr
-				}
-				break
-			}
-			if !still {
-				break
-			}
-			if err = sleepCtx(ctx, 200*time.Millisecond); err != nil {
-				return err
-			}
-		}
-	}
 	restore := func(cause error) error {
 		restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -276,6 +260,27 @@ func (a *app) service(ctx context.Context, action string) error {
 		}
 		_ = os.Remove(path)
 		return cause
+	}
+	if wasLoaded {
+		if err = launch(ctx, "bootout", target); err != nil {
+			return err
+		}
+		// launchctl bootout can finish tearing down asynchronously; wait briefly before re-bootstrapping.
+		for range 10 {
+			_, still, checkErr := launchPrint(ctx, target)
+			if checkErr != nil {
+				if errors.Is(checkErr, context.Canceled) {
+					return restore(checkErr)
+				}
+				break
+			}
+			if !still {
+				break
+			}
+			if err = sleepCtx(ctx, 200*time.Millisecond); err != nil {
+				return restore(err)
+			}
+		}
 	}
 	if err = atomicWrite(path, def); err != nil {
 		return restore(err)

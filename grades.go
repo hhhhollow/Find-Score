@@ -43,14 +43,6 @@ func keys(gs []grade, old map[string]string) []string {
 		}
 		groups[key] = append(groups[key], i)
 	}
-	suffixedBases := map[string]bool{}
-	for k := range old {
-		if first := strings.IndexByte(k, '|'); first >= 0 {
-			if second := strings.IndexByte(k[first+1:], '|'); second >= 0 {
-				suffixedBases[k[:first+1+second]] = true
-			}
-		}
-	}
 	result := make([]string, len(gs))
 	used := map[string]bool{}
 	for _, base := range order {
@@ -71,7 +63,17 @@ func keys(gs []grade, old map[string]string) []string {
 			pos := unmatched[0]
 			id := strings.TrimSpace(gs[group[pos]].ID)
 			_, hasBase := old[base]
-			if !hasBase && suffixedBases[base] && id != "" {
+			hasSuffixed := false
+			if !hasBase && id != "" {
+				prefix := base + "|"
+				for k := range old {
+					if strings.HasPrefix(k, prefix) {
+						hasSuffixed = true
+						break
+					}
+				}
+			}
+			if !hasBase && hasSuffixed && id != "" {
 				candidates[pos] = base + "|" + id
 			} else {
 				candidates[pos] = base
@@ -163,18 +165,18 @@ func (g grade) format(user, previous string, updated bool) string {
 		lines = append(lines, "学期："+truncateUTF8(termName(g.Term, user), 120))
 	}
 	if g.Usual != "" {
-		lines = append(lines, "平时成绩："+g.Usual)
+		lines = append(lines, "平时成绩："+truncateUTF8(g.Usual, 120))
 	}
 	if g.Final != "" {
-		lines = append(lines, "期末成绩："+g.Final)
+		lines = append(lines, "期末成绩："+truncateUTF8(g.Final, 120))
 	}
-	score := g.Score
+	score := truncateUTF8(g.Score, 120)
 	if updated {
-		score = previous + " → " + score
+		score = truncateUTF8(previous, 120) + " → " + score
 	}
 	lines = append(lines, "总成绩："+score)
 	if g.Credit != "" {
-		lines = append(lines, "学分："+g.Credit)
+		lines = append(lines, "学分："+truncateUTF8(g.Credit, 120))
 	}
 	return strings.Join(lines, "\n")
 }

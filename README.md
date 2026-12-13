@@ -89,7 +89,7 @@ find-score check --manual
 - 可选的 `heartbeat_url` 必须为 HTTPS 地址，允许查询参数。每次成功查询后发送一次 GET 心跳。心跳失败记入日志。
 - `cookies.json` 保存登录会话。过期后优先用 TGC 续期，再尝试 SM2 密码登录。若需人工验证，在浏览器登录后通过 `pbpaste | ./find-score cookie -i` 导入 Cookie。支持请求头字符串、JSON 对象和数组。请勿将 Cookie 放在命令行参数中。
 - 会话请求限定为学校域名下的 HTTPS 地址。缺少中间证书时，程序可通过 AIA 补全证书链，并将经过验证的中间证书缓存到 `ca_intermediates.pem`。信任根来自系统。
-- `grades_cache.json` 保存成绩快照，`status.json` 记录健康状态和告警时间。`.grade_monitor.lock` 用于串行执行查询和 Cookie 修改。日志保存在 `grade_monitor.log` 和 `launchd.stderr.log`。
+- `grades_cache.json` 保存成绩快照，`status.json` 记录健康状态和告警时间。切换 `jwxt.username` 时程序会自动按学号隔离会话、成绩基线和健康记录（归档于 `.accounts/`）。`.grade_monitor.lock` 用于串行执行查询和 Cookie 修改。日志保存在 `grade_monitor.log` 和 `launchd.stderr.log`。
 - 本地配置包含明文凭据，请仅允许本人读取。新建的运行数据文件使用 `0600` 权限。请勿上传整个运行目录。
 
 ## 开发和发布

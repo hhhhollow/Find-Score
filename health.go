@@ -107,10 +107,6 @@ func (st status) health(interval int, now time.Time) (string, bool) {
 	return "🔴 " + state + detail, false
 }
 
-func (a *app) printHealth(interval int) (bool, error) {
-	return a.printHealthFor(interval, "")
-}
-
 func (a *app) printHealthFor(interval int, username string) (bool, error) {
 	if want := accountID(username); want != "" {
 		if owner := a.currentAccountOwner(); owner != "" && owner != want {
@@ -216,6 +212,10 @@ func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 		return switchErr
 	} else if switched {
 		a.logf("检测到学号变更，已隔离原账号数据")
+	} else if acc := accountID(c.JWXT.Username); acc != "" && a.currentAccountOwner() == "" {
+		if ownerErr := a.setAccountOwner(acc); ownerErr != nil {
+			a.logError(ownerErr)
+		}
 	}
 	st, err := a.loadStatusForCheck()
 	if err != nil {

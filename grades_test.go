@@ -364,6 +364,16 @@ func TestLongCourseNamePreservesScoreAndChunkResume(t *testing.T) {
 	if !strings.Contains(strings.Join(bodies, ""), "90 → 99") {
 		t.Fatalf("score truncated out of notification: %q", bodies)
 	}
+	// Direct narrow splitGradeMessages budget still preserves the score line via fitGradeItem.
+	narrow := splitGradeMessages(nil, []string{strings.Repeat("课", 200) + "\n学期：大二\n平时成绩：90\n期末成绩：99\n总成绩：90 → 99"}, "", 120)
+	if !strings.Contains(narrow[0].Body, "总成绩：90 → 99") {
+		t.Fatalf("narrow fitGradeItem lost score: %q", narrow[0].Body)
+	}
+	// Course names containing '|' keep their exact base key across rounds.
+	pipeOld := map[string]string{"2025-2026-2|实验A|实验B": "88"}
+	if got := keys([]grade{{Term: "2025-2026-2", Name: "实验A|实验B", Score: "88"}}, pipeOld); got[0] != "2025-2026-2|实验A|实验B" {
+		t.Fatalf("pipe in course name corrupted base key: %v", got)
+	}
 
 	// Multi-chunk push resumes from unconfirmed chunk instead of replaying confirmed chunks.
 	a2, _, _ := newTestApp(t)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -76,6 +77,33 @@ func unknownKeys(prefix string, raw map[string]json.RawMessage, allowed ...strin
 
 func (a *app) loadConfig() (config, error) {
 	return loadConfig(a.path(configFile))
+}
+
+func (a *app) configuredUsername() (string, error) {
+	var raw map[string]json.RawMessage
+	err := readJSON(a.path(configFile), &raw)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if raw == nil {
+		return "", errors.New("配置文件必须是 JSON 对象")
+	}
+	jwxtBytes, ok := raw["jwxt"]
+	if !ok {
+		return "", errors.New("缺少 jwxt 配置")
+	}
+	var jwxt jwxtConfig
+	if json.Unmarshal(jwxtBytes, &jwxt) != nil {
+		return "", errors.New("jwxt 配置无效")
+	}
+	u := strings.TrimSpace(jwxt.Username)
+	if u == "" {
+		return "", errors.New("jwxt.username 不能为空")
+	}
+	return u, nil
 }
 
 func loadConfig(path string) (config, error) {

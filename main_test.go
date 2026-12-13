@@ -600,4 +600,46 @@ func TestAccountSwitchIsolation(t *testing.T) {
 	if len(pushes) != 1 || pushes[0] != "/destA/" {
 		t.Fatalf("expected restored A update to /destA/, got %v", pushes)
 	}
+
+	// cookie view / cookie --clear / cookie -i with partial config or mismatched XH must never leak or clobber A's session.
+	var stdout bytes.Buffer
+	a.stdout = &stdout
+	if err := atomicWrite(a.path(configFile), []byte(`{"jwxt":{"username":"B"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := a.run(context.Background(), []string{"cookie"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "尚未创建 Cookie 文件") {
+		t.Fatalf("account B saw account A cookies: %s", stdout.String())
+	}
+	if err := a.run(context.Background(), []string{"cookie", "--clear"}); err != nil {
+		t.Fatal(err)
+	}
+	// Importing a cookie whose response XH belongs to A while config username is B must fail without overwriting.
+	a.schoolClient = func(cs []cookie) *session {
+		return &session{
+			app: a,
+			Client: &http.Client{
+				Jar:           newJar(cs),
+				CheckRedirect: noRedirect,
+				Transport: transport(func(r *http.Request) (*http.Response, error) {
+					return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"XH":"A","KCH":"CS","XSZCJ":"90"}]}}}`), nil
+				}),
+			},
+		}
+	}
+	a.stdin = strings.NewReader("_WEU=wrong-owner")
+	if err := a.run(context.Background(), []string{"cookie", "-i"}); err == nil {
+		t.Fatal("accepted cookie belonging to another XH")
+	}
+	// Switch back to A and verify A's archived cookie survived B's --clear and failed import.
+	if err := atomicWrite(a.path(configFile), []byte(`{"jwxt":{"username":"A","password":"pw"},"bark":{"key":"destA"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := a.run(context.Background(), []string{"cookie"}); err != nil || !strings.Contains(stdout.String(), "_WEU=true") {
+		t.Fatalf("account A archived cookie lost: err=%v out=%s", err, stdout.String())
+	}
 }

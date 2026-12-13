@@ -393,7 +393,7 @@ func readTTYInput(r io.Reader, limit int) ([]byte, error) {
 	}
 }
 
-func readSecretTTY(ctx context.Context, fd, limit int) ([]byte, error) {
+func readSecretTTY(ctx context.Context, fd int, r io.Reader, limit int) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -408,7 +408,7 @@ func readSecretTTY(ctx context.Context, fd, limit int) ([]byte, error) {
 	}
 	ch := make(chan result, 1)
 	go func() {
-		data, err := readTTYInput(os.Stdin, limit)
+		data, err := readTTYInput(r, limit)
 		ch <- result{data, err}
 	}()
 	select {
@@ -449,7 +449,14 @@ func readStreamWithContext(ctx context.Context, r io.Reader, limit int) ([]byte,
 func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 	path := a.path(cookieFile)
 	if !importing && !clear {
-		raw, err := os.ReadFile(path)
+		readPath := path
+		if user, userErr := a.configuredUsername(); userErr == nil && user != "" {
+			want := accountID(user)
+			if owner := a.currentAccountOwner(); owner != "" && owner != want {
+				readPath = a.path(accountsDir + "/" + want + "/" + cookieFile)
+			}
+		}
+		raw, err := os.ReadFile(readPath)
 		if os.IsNotExist(err) {
 			fmt.Fprintln(a.stdout, "尚未创建 Cookie 文件")
 			return nil
@@ -461,7 +468,7 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 		if err != nil {
 			return err
 		}
-		info, err := os.Stat(path)
+		info, err := os.Stat(readPath)
 		if err != nil {
 			return err
 		}
@@ -481,7 +488,7 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 		var err error
 		if a.stdinIsTTY {
 			fmt.Fprintln(a.stdout, "粘贴 Cookie 后按回车（隐藏输入；支持长粘贴及多行 JSON，也可按 Ctrl+D 提交或使用 pbpaste | find-score cookie -i）")
-			raw, err = readSecretTTY(ctx, int(os.Stdin.Fd()), maxCookieInputBytes)
+			raw, err = readSecretTTY(ctx, int(os.Stdin.Fd()), a.stdin, maxCookieInputBytes)
 			fmt.Fprintln(a.stdout)
 		} else {
 			raw, err = readStreamWithContext(ctx, a.stdin, maxCookieInputBytes)
@@ -499,7 +506,19 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 		return err
 	}
 	defer f.Close()
+	user, userErr := a.configuredUsername()
+	if userErr != nil && a.currentAccountOwner() != "" {
+		return fmt.Errorf("配置文件无效，无法确认当前学号归属: %w", userErr)
+	}
 	if clear {
+		if user != "" {
+			if _, switchErr := a.switchAccount(user); switchErr != nil {
+				return switchErr
+			}
+			if a.currentAccountOwner() == "" {
+				_ = a.setAccountOwner(accountID(user))
+			}
+		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -510,7 +529,7 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 	defer s.CloseIdleConnections()
 	p, err := s.query(ctx, listURL, url.Values{"pageSize": {"1"}, "pageNumber": {"1"}})
 	if err == nil {
-		_, err = parsePageRows(p)
+		_, err = parsePageRowsForUser(p, user)
 	}
 	if err != nil {
 		return fmt.Errorf("Cookie 校验失败，未覆盖本地文件: %w", err)
@@ -519,13 +538,11 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 	if len(saved) == 0 {
 		return errors.New("Cookie 校验失败，未保留有效会话，未覆盖本地文件")
 	}
-	if c, cfgErr := a.loadConfig(); cfgErr == nil && c.JWXT.Username != "" {
-		if _, switchErr := a.switchAccount(c.JWXT.Username); switchErr != nil {
+	if user != "" {
+		if _, switchErr := a.switchAccount(user); switchErr != nil {
 			return switchErr
 		}
-		if a.currentAccountOwner() == "" {
-			_ = a.setAccountOwner(accountID(c.JWXT.Username))
-		}
+		_ = a.setAccountOwner(accountID(user))
 	}
 	if err = saveJSON(path, saved); err == nil {
 		fmt.Fprintf(a.stdout, "已验证并保存 %d 个 Cookie\n", len(saved))
