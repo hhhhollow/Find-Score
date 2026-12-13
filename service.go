@@ -56,6 +56,74 @@ func launchPrint(ctx context.Context, target string) ([]byte, bool) {
 	return info, err == nil
 }
 
+func launchSummary(info []byte) []string {
+	var lines []string
+	depth := 0
+	for _, raw := range strings.Split(string(info), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "}") {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth == 1 && (strings.HasPrefix(line, "state =") || strings.HasPrefix(line, "runs =") || strings.HasPrefix(line, "last exit code =")) {
+			lines = append(lines, line)
+		}
+		if strings.HasSuffix(line, "{") {
+			depth++
+		}
+	}
+	return lines
+}
+
+func (a *app) serviceStatus(path string, def []byte, c config, configErr error, info []byte, loaded bool) error {
+	fmt.Fprintln(a.stdout, "定义文件:", path)
+	for _, line := range launchSummary(info) {
+		fmt.Fprintln(a.stdout, line)
+	}
+	valid := false
+	if configErr != nil {
+		fmt.Fprintf(a.stdout, "配置状态: 无效 (%v)\n", configErr)
+		if _, readErr := os.Stat(path); os.IsNotExist(readErr) {
+			fmt.Fprintln(a.stdout, "后台任务定义缺失，修复配置后请执行 find-score start")
+		}
+	} else {
+		current, readErr := os.ReadFile(path)
+		valid = readErr == nil && bytes.Equal(current, def)
+		if valid {
+			fmt.Fprintln(a.stdout, "后台程序:", a.exe)
+		} else {
+			fmt.Fprintln(a.stdout, "后台任务定义缺失或已过期，请执行 find-score restart")
+		}
+	}
+	interval := c.Interval
+	if configErr != nil || interval <= 0 {
+		interval = defaultInterval
+	}
+	ok, err := a.printHealth(interval)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(a.stdout, "=== 最近日志 ===")
+	if err = a.logs(15); err != nil {
+		return err
+	}
+	if !loaded {
+		return unloaded
+	}
+	if configErr != nil {
+		return configErr
+	}
+	if !ok || !valid {
+		return errors.New("请检查后台任务或查询状态")
+	}
+	return nil
+}
+
 func (a *app) service(ctx context.Context, action string) error {
 	if runtime.GOOS != "darwin" {
 		return errors.New("后台服务仅支持 macOS")
@@ -78,45 +146,7 @@ func (a *app) service(ctx context.Context, action string) error {
 	}
 	info, loaded := launchPrint(ctx, target)
 	if action == "status" {
-		fmt.Fprintln(a.stdout, "定义文件:", path)
-		for _, line := range strings.Split(string(info), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "state =") || strings.HasPrefix(line, "runs =") || strings.HasPrefix(line, "last exit code =") {
-				fmt.Fprintln(a.stdout, line)
-			}
-		}
-		if configErr != nil {
-			fmt.Fprintf(a.stdout, "配置状态: 无效 (%v)\n", configErr)
-		}
-		current, readErr := os.ReadFile(path)
-		valid := readErr == nil && bytes.Equal(current, def) && configErr == nil
-		if valid {
-			fmt.Fprintln(a.stdout, "后台程序:", a.exe)
-		} else {
-			fmt.Fprintln(a.stdout, "后台任务定义缺失或已过期，请执行 find-score restart")
-		}
-		interval := c.Interval
-		if configErr != nil || interval <= 0 {
-			interval = defaultInterval
-		}
-		ok, err := a.printHealth(interval)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(a.stdout, "=== 最近日志 ===")
-		if err = a.logs(15); err != nil {
-			return err
-		}
-		if !loaded {
-			return unloaded
-		}
-		if configErr != nil {
-			return configErr
-		}
-		if !ok || !valid {
-			return errors.New("请检查后台任务或查询状态")
-		}
-		return nil
+		return a.serviceStatus(path, def, c, configErr, info, loaded)
 	}
 	if action == "stop" {
 		if loaded {

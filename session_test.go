@@ -79,7 +79,7 @@ func TestSessionBoundaries(t *testing.T) {
 			t.Fatal("unsafe target", target)
 		}
 	}
-	for _, raw := range []string{"", "[]", "{}", "bad", `[{"name":"a"}]`, `[{"value":"x"}]`, `[{"name":"a","value":null}]`} {
+	for _, raw := range []string{"", "[]", "{}", "bad", `{"a":null}`, `[{"name":"a"}]`, `[{"value":"x"}]`, `[{"name":"a","value":null}]`} {
 		if _, err := parseCookies(raw, true); err == nil {
 			t.Fatal("accepted invalid cookie", raw)
 		}
@@ -368,15 +368,24 @@ func TestPages(t *testing.T) {
 					body = strings.Replace(body, "[]", rows, 1)
 				case "details":
 					body = `{"code":"0","datas":{"details":{"itemScores":[{"code":"PSCJ","value":88},{"code":"QMCJ","value":"90"}]}}}`
+					resp := response(r, code, body)
+					resp.Header.Add("Set-Cookie", "_WEU=details-refreshed; Path=/")
+					return resp, nil
 				}
 				return response(r, code, body), nil
 			})
 			ctx := context.Background()
 			if mode == "details" {
 				g := grade{ID: "id", Items: true}
-				s.details(ctx, &g)
+				if err := s.details(ctx, &g); err != nil {
+					t.Fatal(err)
+				}
 				if g.Usual != "88" || g.Final != "90" {
 					t.Fatal(g)
+				}
+				var saved []cookie
+				if err := readJSON(a.path(cookieFile), &saved); err != nil || newJar(saved).value("_WEU") != "details-refreshed" {
+					t.Fatalf("details refreshed cookie not persisted: %+v (%v)", saved, err)
 				}
 				return
 			}

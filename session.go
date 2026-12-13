@@ -262,13 +262,20 @@ func (s *session) login(ctx context.Context, c config) error {
 		keep := slices.DeleteFunc(s.jar().snapshot(), func(c cookie) bool {
 			return strings.TrimPrefix(c.Domain, ".") == jwHost
 		})
-		s.Jar = newJar(keep)
-		if r, _, err := s.request(ctx, loginURL, nil, false); err == nil && isRedirect(r.StatusCode) {
-			if loc, err := r.Location(); err == nil && trusted(loc) && loc.Hostname() == jwHost && loc.Query().Get("ticket") != "" && s.consume(ctx, loc.String()) == nil {
-				return s.saveCookies()
+		renewJar := newJar(keep)
+		if renewJar.value("TGC") != "" {
+			s.Jar = renewJar
+			if r, _, err := s.request(ctx, loginURL, nil, false); err == nil && isRedirect(r.StatusCode) {
+				if loc, locErr := r.Location(); locErr == nil && trusted(loc) && loc.Hostname() == jwHost && loc.Query().Get("ticket") != "" {
+					if consumeErr := s.consume(ctx, loc.String()); consumeErr == nil {
+						return s.saveCookies()
+					} else if errors.Is(consumeErr, context.Canceled) {
+						return consumeErr
+					}
+				}
+			} else if errors.Is(err, context.Canceled) {
+				return err
 			}
-		} else if errors.Is(err, context.Canceled) {
-			return err
 		}
 	}
 	s.Jar = newJar(nil)
@@ -407,18 +414,22 @@ func (s *session) pages(ctx context.Context) ([]grade, error) {
 	return nil, errors.New("成绩列表超过 100 页")
 }
 
-func (s *session) details(ctx context.Context, g *grade) {
+func (s *session) details(ctx context.Context, g *grade) error {
 	if !g.Items || g.ID == "" {
-		return
+		return nil
 	}
 	p, err := s.query(ctx, appURL+"/api/wdcj/details.do", url.Values{"WID": {g.ID}})
 	if err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return err
+		}
 		s.app.logf("获取课程「%s」明细失败: %v", g.Name, err)
-		return
+		return nil
 	}
+	s.persistRefreshedCookies()
 	if p.Datas.Details == nil {
 		s.app.logf("课程「%s」明细响应缺少 details 字段", g.Name)
-		return
+		return nil
 	}
 	for _, item := range p.Datas.Details.ItemScores {
 		switch item["code"] {
@@ -428,6 +439,7 @@ func (s *session) details(ctx context.Context, g *grade) {
 			g.Final = text(item["value"])
 		}
 	}
+	return nil
 }
 
 func (s *session) persistRefreshedCookies() {

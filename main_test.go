@@ -326,13 +326,17 @@ func TestCookieImportPreservesOldAndUpdatesJar(t *testing.T) {
 			t.Fatal("lost session", readErr)
 		}
 	}
-	// Successful import with "Cookie: " prefix saves deduplicated + server-refreshed cookies.
+	// Successful import with "Cookie: " prefix saves deduplicated + server-refreshed cookies,
+	// while assigning TGC to the SSO domain instead of jwxt.
 	a.schoolClient = func(cs []cookie) *session {
 		return &session{
 			Client: &http.Client{
 				Jar:           newJar(cs),
 				CheckRedirect: noRedirect,
 				Transport: transport(func(r *http.Request) (*http.Response, error) {
+					if _, err := r.Cookie("TGC"); err == nil {
+						t.Fatal("TGC leaked to jwxt host")
+					}
 					resp := response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[]}}}`)
 					resp.Header.Add("Set-Cookie", "_WEU=refreshed; Path=/")
 					return resp, nil
@@ -341,7 +345,7 @@ func TestCookieImportPreservesOldAndUpdatesJar(t *testing.T) {
 			app: a,
 		}
 	}
-	a.stdin = strings.NewReader("Cookie: _WEU=initial; _WEU=dup; GS_SESSIONID=sid")
+	a.stdin = strings.NewReader("Cookie: _WEU=initial; _WEU=dup; GS_SESSIONID=sid; TGC=sso-ticket")
 	stdout.Reset()
 	if err := a.run(context.Background(), []string{"cookie", "-i"}); err != nil {
 		t.Fatal(err)
@@ -351,7 +355,160 @@ func TestCookieImportPreservesOldAndUpdatesJar(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := newJar(saved)
-	if len(saved) != 2 || j.value("_WEU") != "refreshed" || j.value("GS_SESSIONID") != "sid" {
+	if len(saved) != 3 || j.value("_WEU") != "refreshed" || j.value("GS_SESSIONID") != "sid" || j.value("TGC") != "sso-ticket" {
 		t.Fatalf("expected deduplicated + refreshed cookies, got %+v", saved)
+	}
+	for _, c := range saved {
+		if c.Name == "TGC" && c.Domain != ssoDomain {
+			t.Fatalf("expected TGC domain %q, got %q", ssoDomain, c.Domain)
+		}
+	}
+}
+
+type chunkedReader struct {
+	chunks [][]byte
+}
+
+func (r *chunkedReader) Read(p []byte) (int, error) {
+	if len(r.chunks) == 0 {
+		return 0, os.ErrClosed
+	}
+	n := copy(p, r.chunks[0])
+	if n < len(r.chunks[0]) {
+		r.chunks[0] = r.chunks[0][n:]
+	} else {
+		r.chunks = r.chunks[1:]
+	}
+	return n, nil
+}
+
+func TestReadTTYInput(t *testing.T) {
+	t.Parallel()
+	// Single-line paste exceeding macOS MAX_CANON (1024 bytes) + CRLF Enter.
+	long := "Cookie: _WEU=" + strings.Repeat("a", 2500)
+	got, err := readTTYInput(&chunkedReader{chunks: [][]byte{[]byte(long), []byte("\r\n")}}, maxCookieInputBytes)
+	if err != nil || string(got) != long {
+		t.Fatalf("long paste failed: len=%d err=%v", len(got), err)
+	}
+
+	// Multi-line JSON pasted across multiple chunks (including chunk ending at newline).
+	multi := "[\n  {\"name\": \"_WEU\", \"value\": \"ok\"}\n]"
+	got, err = readTTYInput(&chunkedReader{chunks: [][]byte{
+		[]byte("[\n"),
+		[]byte("  {\"name\": \"_WEU\", \"value\": \"ok\"}\n"),
+		[]byte("]\r\n"),
+	}}, maxCookieInputBytes)
+	if err != nil || strings.TrimSpace(string(got)) != multi {
+		t.Fatalf("multi-line JSON paste failed: got=%q err=%v", string(got), err)
+	}
+
+	// Bracketed paste markers are stripped cleanly.
+	got, err = readTTYInput(&chunkedReader{chunks: [][]byte{
+		[]byte("\x1b[200~{\"_WEU\":\"ok\"}\x1b[201~\r"),
+	}}, maxCookieInputBytes)
+	if err != nil || string(got) != `{"_WEU":"ok"}` {
+		t.Fatalf("bracketed paste failed: got=%q err=%v", string(got), err)
+	}
+
+	// Backspace removes full UTF-8 rune and Ctrl+D submits.
+	got, err = readTTYInput(&chunkedReader{chunks: [][]byte{
+		[]byte("ab中\x7fc\x04"),
+	}}, maxCookieInputBytes)
+	if err != nil || string(got) != "abc" {
+		t.Fatalf("backspace/Ctrl+D failed: got=%q err=%v", string(got), err)
+	}
+
+	// Incomplete JSON submits on double Enter instead of hanging.
+	got, err = readTTYInput(&chunkedReader{chunks: [][]byte{
+		[]byte("[{\"name\":"),
+		[]byte("\r"),
+		[]byte("\r"),
+	}}, maxCookieInputBytes)
+	if err != nil || strings.TrimSpace(string(got)) != `[{"name":` {
+		t.Fatalf("incomplete JSON double-enter failed: got=%q err=%v", string(got), err)
+	}
+
+	// Ctrl+C returns context.Canceled immediately.
+	if _, err := readTTYInput(&chunkedReader{chunks: [][]byte{[]byte("abc\x03")}}, maxCookieInputBytes); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Ctrl+C expected context.Canceled, got %v", err)
+	}
+
+	// Exceeding limit fails cleanly.
+	if _, err := readTTYInput(&chunkedReader{chunks: [][]byte{[]byte(strings.Repeat("x", 100))}}, 32); err == nil {
+		t.Fatal("expected size limit error")
+	}
+}
+
+func TestLaunchSummaryAndServiceStatus(t *testing.T) {
+	t.Parallel()
+	sample := []byte(`gui/501/com.hhhhollow.gradeMonitor = {
+	active count = 0
+	type = LaunchAgent
+	state = not running
+	runs = 276
+	last exit code = 0
+
+	resource coalition = {
+		ID = 2246491
+		state = active
+	}
+
+	jetsam coalition = {
+		ID = 2246492
+		state = active
+	}
+}
+`)
+	gotLines := launchSummary(sample)
+	wantLines := []string{"state = not running", "runs = 276", "last exit code = 0"}
+	if strings.Join(gotLines, "\n") != strings.Join(wantLines, "\n") {
+		t.Fatalf("launchSummary = %q, want %q", gotLines, wantLines)
+	}
+
+	a, stdout, _ := newTestApp(t)
+	plistPath := a.path(label + ".plist")
+	c := config{Interval: 5}
+	def := plist(a.exe, a.dir, c.Interval)
+	if err := atomicWrite(plistPath, def); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveJSON(a.path(statusFile), status{State: "HEALTHY", LastSuccess: time.Now().Format(time.DateTime)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Healthy + matching plist.
+	if err := a.serviceStatus(plistPath, def, c, nil, sample, true); err != nil {
+		t.Fatalf("expected healthy status, got %v", err)
+	}
+	if strings.Contains(stdout.String(), "state = active") || !strings.Contains(stdout.String(), "state = not running") || !strings.Contains(stdout.String(), "后台程序:") {
+		t.Fatalf("unexpected healthy output:\n%s", stdout.String())
+	}
+
+	// Invalid config with existing plist must not misdirect user to run restart.
+	stdout.Reset()
+	cfgErr := errors.New("bad config")
+	if err := a.serviceStatus(plistPath, def, config{}, cfgErr, sample, true); !errors.Is(err, cfgErr) {
+		t.Fatalf("expected configErr, got %v", err)
+	}
+	if strings.Contains(stdout.String(), "find-score restart") || !strings.Contains(stdout.String(), "配置状态: 无效") {
+		t.Fatalf("unexpected invalid-config output:\n%s", stdout.String())
+	}
+
+	// Stale plist prompts restart.
+	stdout.Reset()
+	if err := atomicWrite(plistPath, []byte("outdated")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.serviceStatus(plistPath, def, c, nil, sample, true); err == nil {
+		t.Fatal("expected error for outdated plist")
+	}
+	if !strings.Contains(stdout.String(), "find-score restart") {
+		t.Fatalf("expected restart hint, got:\n%s", stdout.String())
+	}
+
+	// Unloaded job returns unloaded sentinel error.
+	stdout.Reset()
+	if err := a.serviceStatus(plistPath, def, c, nil, nil, false); !errors.Is(err, unloaded) {
+		t.Fatalf("expected unloaded, got %v", err)
 	}
 }

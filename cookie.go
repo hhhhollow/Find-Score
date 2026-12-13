@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,11 +16,22 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 )
 
-const maxCookieInputBytes = 1 << 20
+const (
+	maxCookieInputBytes = 1 << 20
+	ssoDomain           = ".sso.bistu.edu.cn"
+)
+
+func defaultCookieDomain(name string) string {
+	if strings.TrimSpace(name) == "TGC" {
+		return ssoDomain
+	}
+	return jwHost
+}
 
 var campus = regexp.MustCompile(`^([a-z0-9-]+\.)*bistu\.edu\.cn$`)
 
@@ -63,7 +75,7 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 			entries = append(entries, cookie{fields["name"], fields["value"], fields["domain"], fields["path"], true})
 		}
 	case strings.HasPrefix(raw, "{"):
-		var m map[string]string
+		var m map[string]json.RawMessage
 		if json.Unmarshal([]byte(raw), &m) != nil {
 			return nil, errCookie
 		}
@@ -73,7 +85,11 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			entries = append(entries, cookie{k, m[k], jwHost, "/", true})
+			var s string
+			if string(m[k]) == "null" || json.Unmarshal(m[k], &s) != nil {
+				return nil, errCookie
+			}
+			entries = append(entries, cookie{k, s, defaultCookieDomain(k), "/", true})
 		}
 	case importing:
 		if len(raw) >= len("cookie:") && strings.EqualFold(raw[:len("cookie:")], "cookie:") {
@@ -81,7 +97,7 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 		}
 		for _, part := range strings.Split(raw, ";") {
 			if k, v, ok := strings.Cut(part, "="); ok {
-				entries = append(entries, cookie{k, strings.TrimSpace(v), jwHost, "/", true})
+				entries = append(entries, cookie{k, strings.TrimSpace(v), defaultCookieDomain(k), "/", true})
 			}
 		}
 	default:
@@ -235,6 +251,90 @@ func (j *jar) markClean() {
 	j.dirty = false
 }
 
+func stripBracketedPaste(b []byte) []byte {
+	b = bytes.ReplaceAll(b, []byte("\x1b[200~"), nil)
+	b = bytes.ReplaceAll(b, []byte("\x1b[201~"), nil)
+	return b
+}
+
+func readTTYInput(r io.Reader, limit int) ([]byte, error) {
+	var buf []byte
+	chunk := make([]byte, 4096)
+	prevCR := false
+	for {
+		n, err := r.Read(chunk)
+		for i := 0; i < n; i++ {
+			c := chunk[i]
+			switch c {
+			case 0x03: // Ctrl+C
+				return nil, context.Canceled
+			case 0x04: // Ctrl+D
+				return stripBracketedPaste(buf), nil
+			case 0x7f, 0x08: // Backspace
+				prevCR = false
+				if len(buf) > 0 {
+					_, size := utf8.DecodeLastRune(buf)
+					buf = buf[:len(buf)-size]
+				}
+				continue
+			case '\r', '\n':
+				if c == '\n' && prevCR {
+					prevCR = false
+					continue
+				}
+				if c == '\r' && i+1 < n && chunk[i+1] == '\n' {
+					i++
+					prevCR = false
+				} else {
+					prevCR = c == '\r'
+				}
+				if i+1 < n {
+					buf = append(buf, '\n')
+					if len(buf) > limit {
+						return nil, errors.New("Cookie 输入过大")
+					}
+					continue
+				}
+				cleaned := stripBracketedPaste(buf)
+				trimmed := bytes.TrimSpace(cleaned)
+				if len(trimmed) == 0 {
+					return cleaned, nil
+				}
+				jsonLike := trimmed[0] == '[' || trimmed[0] == '{'
+				if !jsonLike || json.Valid(trimmed) || bytes.HasSuffix(buf, []byte("\n")) {
+					return cleaned, nil
+				}
+				buf = append(buf, '\n')
+				if len(buf) > limit {
+					return nil, errors.New("Cookie 输入过大")
+				}
+				continue
+			default:
+				prevCR = false
+				buf = append(buf, c)
+				if len(buf) > limit {
+					return nil, errors.New("Cookie 输入过大")
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return stripBracketedPaste(buf), nil
+			}
+			return nil, err
+		}
+	}
+}
+
+func readSecretTTY(fd, limit int) ([]byte, error) {
+	oldState, err := term.MakeRaw(fd)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = term.Restore(fd, oldState) }()
+	return readTTYInput(os.Stdin, limit)
+}
+
 func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 	path := a.path(cookieFile)
 	if !importing && !clear {
@@ -269,8 +369,8 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 		var raw []byte
 		var err error
 		if a.stdinIsTTY {
-			fmt.Fprintln(a.stdout, "粘贴 Cookie 后回车（隐藏输入）")
-			raw, err = term.ReadPassword(int(os.Stdin.Fd()))
+			fmt.Fprintln(a.stdout, "粘贴 Cookie 后按回车（隐藏输入；支持长粘贴及多行 JSON，也可按 Ctrl+D 提交或使用 pbpaste | find-score cookie -i）")
+			raw, err = readSecretTTY(int(os.Stdin.Fd()), maxCookieInputBytes)
 			fmt.Fprintln(a.stdout)
 		} else {
 			raw, err = io.ReadAll(io.LimitReader(a.stdin, maxCookieInputBytes+1))

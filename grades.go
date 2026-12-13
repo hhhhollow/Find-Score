@@ -269,7 +269,9 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 		if old == nil || ok && score == g.Score {
 			continue
 		}
-		s.details(ctx, &g)
+		if err := s.details(ctx, &g); err != nil {
+			return "", err
+		}
 		line := g.format(c.JWXT.Username, score, ok)
 		if ok {
 			changed = append(changed, line)

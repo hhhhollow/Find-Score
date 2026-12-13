@@ -265,3 +265,39 @@ func TestDuplicateKeys(t *testing.T) {
 		t.Fatal("repeated ID collision", got)
 	}
 }
+
+func TestDetailsCancelStopsCompare(t *testing.T) {
+	t.Parallel()
+	a, _, _ := newTestApp(t)
+	if err := saveJSON(a.path(cacheFile), map[string]string{"2025-2026-1|OLD": "90"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := a.newSession(nil)
+	detailCalls := 0
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		detailCalls++
+		cancel()
+		return nil, context.Canceled
+	})
+	sent := 0
+	send := func(context.Context, notification) error {
+		sent++
+		return nil
+	}
+	gs := []grade{
+		{Term: "2025-2026-2", No: "CS1", Name: "课程1", Score: "95", ID: "1", Items: true},
+		{Term: "2025-2026-2", No: "CS2", Name: "课程2", Score: "96", ID: "2", Items: true},
+	}
+	_, err := s.compare(ctx, config{}, gs, false, send)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if detailCalls != 1 || sent != 0 {
+		t.Fatalf("compare continued after cancel: detailCalls=%d sent=%d", detailCalls, sent)
+	}
+	var cached map[string]string
+	if err := readJSON(a.path(cacheFile), &cached); err != nil || len(cached) != 1 {
+		t.Fatalf("cache modified on canceled details: %+v (%v)", cached, err)
+	}
+}
