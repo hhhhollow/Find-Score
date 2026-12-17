@@ -30,6 +30,7 @@ func plist(exe, dir string, minutes int) []byte {
 <key>ProgramArguments</key><array><string>%s</string><string>check</string></array>
 <key>WorkingDirectory</key><string>%s</string>
 <key>EnvironmentVariables</key><dict><key>FIND_SCORE_HOME</key><string>%[3]s</string></dict>
+<key>LimitLoadToSessionType</key><string>Background</string>
 <key>RunAtLoad</key><true/>
 <key>StartInterval</key><integer>%[4]d</integer>
 <key>ProcessType</key><string>Background</string>
@@ -42,9 +43,17 @@ func plist(exe, dir string, minutes int) []byte {
 }
 
 var (
-	unloaded      = errors.New("后台任务未加载")
-	unloadTimeout = errors.New("等待后台任务卸载超时，已保留任务定义")
+	unloaded          = errors.New("后台任务未加载")
+	unloadTimeout     = errors.New("等待后台任务卸载超时，已保留任务定义")
+	domainUnavailable = errors.New("launchd 会话域不可用")
 )
+
+func legacyDomainFor(domain string) string {
+	if uid, ok := strings.CutPrefix(domain, "user/"); ok && uid != "" {
+		return "gui/" + uid
+	}
+	return ""
+}
 
 func launch(ctx context.Context, args ...string) error {
 	if err := ctx.Err(); err != nil {
@@ -79,6 +88,12 @@ func launchPrint(ctx context.Context, target string) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 	msg := strings.TrimSpace(stderr.String())
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 125 {
+		if msg == "" {
+			return nil, false, fmt.Errorf("%w: launchctl print: %w", domainUnavailable, err)
+		}
+		return nil, false, fmt.Errorf("%w: launchctl print: %w %s", domainUnavailable, err, msg)
+	}
 	if msg == "" {
 		return nil, false, fmt.Errorf("launchctl print: %w", err)
 	}
@@ -112,8 +127,22 @@ func launchSummary(info []byte) []string {
 }
 
 func (a *app) serviceStatus(path string, def []byte, c config, configErr error, info []byte, loaded bool) error {
+	return a.serviceStatusFor(path, def, c, configErr, "", info, loaded, "", nil, false)
+}
+
+func (a *app) serviceStatusFor(path string, def []byte, c config, configErr error, domain string, info []byte, loaded bool, legacyDomain string, legacyInfo []byte, legacyLoaded bool) error {
 	fmt.Fprintln(a.stdout, "定义文件:", path)
-	summaryLines, loadedProgram := launchTopLevel(info)
+	anyLoaded := loaded || legacyLoaded
+	displayInfo := info
+	displayDomain := domain
+	if !loaded && legacyLoaded {
+		displayInfo = legacyInfo
+		displayDomain = legacyDomain
+	}
+	if anyLoaded && displayDomain != "" {
+		fmt.Fprintln(a.stdout, "会话域:", displayDomain)
+	}
+	summaryLines, loadedProgram := launchTopLevel(displayInfo)
 	for _, line := range summaryLines {
 		fmt.Fprintln(a.stdout, line)
 	}
@@ -126,11 +155,16 @@ func (a *app) serviceStatus(path string, def []byte, c config, configErr error, 
 	} else {
 		current, readErr := os.ReadFile(path)
 		fileValid := readErr == nil && bytes.Equal(current, def)
-		programMatch := !loaded || loadedProgram == "" || loadedProgram == a.exe
-		valid = fileValid && programMatch
+		programMatch := !anyLoaded || loadedProgram == "" || loadedProgram == a.exe
+		sessionValid := !legacyLoaded
+		valid = fileValid && programMatch && sessionValid
 		switch {
 		case valid:
 			fmt.Fprintln(a.stdout, "后台程序:", a.exe)
+		case loaded && legacyLoaded:
+			fmt.Fprintf(a.stdout, "检测到旧版图形会话 (%s) 中仍有同名任务，请执行 find-score restart 清理\n", legacyDomain)
+		case !loaded && legacyLoaded:
+			fmt.Fprintf(a.stdout, "后台任务仍在旧版图形会话 (%s) 中运行，请执行 find-score restart 迁移至后台会话\n", legacyDomain)
 		case fileValid && !programMatch:
 			fmt.Fprintln(a.stdout, "已加载程序:", loadedProgram)
 			fmt.Fprintln(a.stdout, "定义文件程序:", a.exe)
@@ -149,7 +183,7 @@ func (a *app) serviceStatus(path string, def []byte, c config, configErr error, 
 	if logErr != nil {
 		fmt.Fprintf(a.stdout, "读取日志失败: %v\n", logErr)
 	}
-	if !loaded {
+	if !anyLoaded {
 		return unloaded
 	}
 	if configErr != nil {
@@ -172,9 +206,20 @@ type launchControl struct {
 	print func(context.Context, string) ([]byte, bool, error)
 }
 
+func (ctl launchControl) probeLegacy(ctx context.Context, target string) ([]byte, bool, error) {
+	if target == "" {
+		return nil, false, nil
+	}
+	info, loaded, err := ctl.print(ctx, target)
+	if errors.Is(err, domainUnavailable) {
+		return nil, false, nil
+	}
+	return info, loaded, err
+}
+
 // bootout can finish asynchronously. A failed probe is not evidence that the
 // job disappeared, and must not allow the plist to be removed or replaced.
-func (ctl launchControl) waitUnloaded(ctx context.Context, target string) error {
+func (ctl launchControl) waitUnloaded(ctx context.Context, target string, allowUnavailable bool) error {
 	for i := 0; i <= 10; i++ {
 		if i > 0 {
 			if err := sleepCtx(ctx, 200*time.Millisecond); err != nil {
@@ -182,6 +227,9 @@ func (ctl launchControl) waitUnloaded(ctx context.Context, target string) error 
 			}
 		}
 		_, loaded, err := ctl.print(ctx, target)
+		if allowUnavailable && errors.Is(err, domainUnavailable) {
+			return ctx.Err()
+		}
 		if err != nil {
 			return err
 		}
@@ -219,7 +267,7 @@ func (a *app) service(ctx context.Context, action string) error {
 		return err
 	}
 	path := filepath.Join(home, "Library", "LaunchAgents", label+".plist")
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	domain := fmt.Sprintf("user/%d", os.Getuid())
 	return a.manageService(ctx, action, path, domain, launchControl{run: launch, print: launchPrint})
 }
 
@@ -228,6 +276,11 @@ func (a *app) manageService(ctx context.Context, action, path, domain string, ct
 		return err
 	}
 	target := domain + "/" + label
+	legacyDomain := legacyDomainFor(domain)
+	legacyTarget := ""
+	if legacyDomain != "" {
+		legacyTarget = legacyDomain + "/" + label
+	}
 	c, configErr := a.loadConfig()
 	if configErr != nil && action != "stop" && action != "status" {
 		return configErr
@@ -245,15 +298,27 @@ func (a *app) manageService(ctx context.Context, action, path, domain string, ct
 	if printErr != nil {
 		return printErr
 	}
+	legacyInfo, legacyLoaded, legacyErr := ctl.probeLegacy(ctx, legacyTarget)
+	if legacyErr != nil {
+		return legacyErr
+	}
 	if action == "status" {
-		return a.serviceStatus(path, def, c, configErr, info, loaded)
+		return a.serviceStatusFor(path, def, c, configErr, domain, info, loaded, legacyDomain, legacyInfo, legacyLoaded)
 	}
 	if action == "stop" {
 		if loaded {
 			if err := ctl.run(ctx, "bootout", target); err != nil {
 				return err
 			}
-			if err := ctl.waitUnloaded(ctx, target); err != nil {
+			if err := ctl.waitUnloaded(ctx, target, false); err != nil {
+				return err
+			}
+		}
+		if legacyLoaded {
+			if err := ctl.run(ctx, "bootout", legacyTarget); err != nil {
+				return err
+			}
+			if err := ctl.waitUnloaded(ctx, legacyTarget, true); err != nil {
 				return err
 			}
 		}
@@ -281,14 +346,17 @@ func (a *app) manageService(ctx context.Context, action, path, domain string, ct
 	}
 	defer os.Remove(staged)
 	installed := false
+	unloadedUser := false
+	unloadedLegacy := false
 	restore := func(cause error) error {
+		hadLoaded := unloadedUser || unloadedLegacy
 		if !hadOld {
 			if installed {
 				if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
 					return fmt.Errorf("%w（清理新定义文件失败: %v）", cause, removeErr)
 				}
 			}
-			if loaded {
+			if hadLoaded {
 				return fmt.Errorf("%w（原定义文件缺失，无法自动恢复，请检查 find-score status）", cause)
 			}
 			return cause
@@ -298,21 +366,28 @@ func (a *app) manageService(ctx context.Context, action, path, domain string, ct
 				return fmt.Errorf("%w（恢复旧定义文件失败: %v）", cause, err)
 			}
 		}
-		if !loaded {
-			return fmt.Errorf("%w（已恢复旧定义文件）", cause)
+		if !hadLoaded {
+			if installed {
+				return fmt.Errorf("%w（已恢复旧定义文件）", cause)
+			}
+			return cause
+		}
+		restoreDomain, restoreTarget, allowUnavailable := domain, target, false
+		if unloadedLegacy && (!unloadedUser || !bytes.Contains(oldDef, []byte("<string>Background</string>"))) {
+			restoreDomain, restoreTarget, allowUnavailable = legacyDomain, legacyTarget, true
 		}
 		// Recovery must also work when the original operation was canceled.
 		restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if !installed {
-			if err := ctl.waitUnloaded(restoreCtx, target); err != nil {
+			if err := ctl.waitUnloaded(restoreCtx, restoreTarget, allowUnavailable); err != nil {
 				if errors.Is(err, unloadTimeout) {
 					return fmt.Errorf("%w（原后台任务仍在加载列表中，请检查 find-score status）", cause)
 				}
 				return fmt.Errorf("%w（无法确认原后台任务状态，请检查 find-score status）", cause)
 			}
 		}
-		if bootErr := ctl.bootstrap(restoreCtx, domain, target, path); bootErr != nil {
+		if bootErr := ctl.bootstrap(restoreCtx, restoreDomain, restoreTarget, path); bootErr != nil {
 			return fmt.Errorf("%w（已恢复旧定义文件，但重新加载旧任务失败: %v）", cause, bootErr)
 		}
 		return fmt.Errorf("%w（已恢复原后台任务）", cause)
@@ -320,11 +395,26 @@ func (a *app) manageService(ctx context.Context, action, path, domain string, ct
 	if loaded {
 		if err := ctl.run(ctx, "bootout", target); err != nil {
 			if ctx.Err() != nil {
+				unloadedUser = true
 				return restore(ctx.Err())
 			}
 			return err
 		}
-		if err := ctl.waitUnloaded(ctx, target); err != nil {
+		unloadedUser = true
+		if err := ctl.waitUnloaded(ctx, target, false); err != nil {
+			return restore(err)
+		}
+	}
+	if legacyLoaded {
+		if err := ctl.run(ctx, "bootout", legacyTarget); err != nil {
+			if ctx.Err() != nil {
+				unloadedLegacy = true
+				return restore(ctx.Err())
+			}
+			return restore(err)
+		}
+		unloadedLegacy = true
+		if err := ctl.waitUnloaded(ctx, legacyTarget, true); err != nil {
 			return restore(err)
 		}
 	}

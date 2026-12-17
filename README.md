@@ -74,7 +74,7 @@ chmod 600 config.json
 | `./find-score cookie --clear` | 清理会话，下次查询重新登录 |
 | `./find-score --help`、`./find-score --version` | 查看帮助、版本 |
 
-任务文件位于 `~/Library/LaunchAgents/com.hhhhollow.gradeMonitor.plist`。两次查询之间进程退出是正常现象。请保持 macOS 用户登录，避免主机睡眠。任务未加载时 `status` 返回 3，已加载但配置过期、监控异常或上次查询过久时返回 1。参数错误返回 2。
+任务文件位于 `~/Library/LaunchAgents/com.hhhhollow.gradeMonitor.plist`，默认运行在当前用户的后台会话（`user/<uid>` / `Background`）中，不依赖图形桌面持续登录。两次查询之间进程退出是正常现象。请避免主机睡眠；系统重启后需进入一次用户会话以拉起后台任务。任务未加载时 `status` 返回 3，已加载但配置过期、监控异常、仍在旧版图形会话或上次查询过久时返回 1。参数错误返回 2。
 
 ## 配置和数据
 
@@ -86,7 +86,7 @@ find-score check --manual
 ```
 
 - `interval_minutes` 默认 20 分钟。距上次成功达到三个查询间隔时，原健康状态会变为 `STALE`。
-- `alert_failure_threshold` 默认连续失败 2 次后告警。风控验证会立即触发首次告警。`alert_cooldown_hours` 默认 6 小时。已告警的故障恢复后发送恢复通知。
+- `alert_failure_threshold` 默认连续失败 2 次后告警。风控验证会立即触发首次告警。`alert_cooldown_hours` 默认 6 小时。已告警的故障恢复后发送恢复通知；若恢复通知发送失败，会在后续查询成功时自动补发。
 - `bark.server` 必须使用 HTTPS。可选的 `bark.ttl` 为非负整数。
 - 可选的 `heartbeat_url` 必须为 HTTPS 地址，允许查询参数。每次成功查询后发送一次 GET 心跳。心跳失败记入日志。
 - `cookies.json` 保存登录会话。过期后优先用 TGC 续期，再尝试 SM2 密码登录。若需人工验证，在浏览器登录后通过 `pbpaste | ./find-score cookie -i` 导入 Cookie。支持请求头字符串、JSON 对象和数组。请勿将 Cookie 放在命令行参数中。

@@ -199,3 +199,118 @@ func TestServiceRestoreEdgeCases(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceBackgroundMigrationAndUnavailableGUI(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"gui-unavailable", "migrate-restart", "migrate-rollback", "stop-legacy", "status-legacy", "status-duplicate"} {
+		t.Run(mode, func(t *testing.T) {
+			a, stdout, _ := newTestApp(t)
+			if err := atomicWrite(a.path(configFile), []byte(`{"jwxt":{"username":"test","password":"test"},"bark":{"key":"test"}}`)); err != nil {
+				t.Fatal(err)
+			}
+			path := a.path("job.plist")
+			newDef := plist(a.exe, a.dir, 20)
+			oldDef := bytes.ReplaceAll(plist(a.exe, a.dir, 5), []byte("<key>LimitLoadToSessionType</key><string>Background</string>\n"), nil)
+			if bytes.Contains(oldDef, []byte("LimitLoadToSessionType")) || bytes.Equal(oldDef, newDef) {
+				t.Fatal("failed to construct legacy plist")
+			}
+			userLoaded := mode == "status-duplicate"
+			guiLoaded := mode != "gui-unavailable"
+			guiUnavailable := mode == "gui-unavailable"
+			if mode == "migrate-restart" || mode == "migrate-rollback" || mode == "stop-legacy" || mode == "status-legacy" {
+				if err := atomicWrite(path, oldDef); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "status-duplicate" {
+				if err := atomicWrite(path, newDef); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var bootstrappedDomains []string
+			ctl := launchControl{
+				print: func(ctx context.Context, target string) ([]byte, bool, error) {
+					if strings.HasPrefix(target, "gui/") {
+						if guiUnavailable {
+							return nil, false, domainUnavailable
+						}
+						return []byte("gui/501/test = {\n\tstate = not running\n\truns = 3\n\tlast exit code = 0\n}\n"), guiLoaded, nil
+					}
+					return []byte("user/501/test = {\n\tstate = not running\n\truns = 5\n\tlast exit code = 0\n}\n"), userLoaded, nil
+				},
+				run: func(ctx context.Context, args ...string) error {
+					switch args[0] {
+					case "bootout":
+						if strings.HasPrefix(args[1], "gui/") {
+							guiLoaded = false
+						} else {
+							userLoaded = false
+						}
+					case "enable":
+					case "bootstrap":
+						bootstrappedDomains = append(bootstrappedDomains, args[1])
+						if mode == "migrate-rollback" && args[1] == "user/501" {
+							return errors.New("bootstrap user failed")
+						}
+						if args[1] == "gui/501" {
+							guiLoaded = true
+						} else {
+							userLoaded = true
+						}
+					default:
+						t.Fatalf("unexpected command %v", args)
+					}
+					return nil
+				},
+			}
+			action := "restart"
+			switch mode {
+			case "stop-legacy":
+				action = "stop"
+			case "status-legacy", "status-duplicate":
+				action = "status"
+			}
+			err := a.manageService(t.Context(), action, path, "user/501", ctl)
+			switch mode {
+			case "gui-unavailable":
+				if err != nil || !userLoaded {
+					t.Fatalf("expected start/restart to succeed with unavailable gui domain: err=%v userLoaded=%t", err, userLoaded)
+				}
+			case "migrate-restart":
+				if err != nil || !userLoaded || guiLoaded {
+					t.Fatalf("migration failed: err=%v userLoaded=%t guiLoaded=%t", err, userLoaded, guiLoaded)
+				}
+				got, readErr := os.ReadFile(path)
+				if readErr != nil || !bytes.Equal(got, newDef) {
+					t.Fatalf("migrated plist mismatch: %v", readErr)
+				}
+			case "migrate-rollback":
+				if err == nil || userLoaded || !guiLoaded {
+					t.Fatalf("rollback failed: err=%v userLoaded=%t guiLoaded=%t", err, userLoaded, guiLoaded)
+				}
+				got, readErr := os.ReadFile(path)
+				if readErr != nil || !bytes.Equal(got, oldDef) {
+					t.Fatalf("old plist was not restored: %v", readErr)
+				}
+				if len(bootstrappedDomains) == 0 || bootstrappedDomains[len(bootstrappedDomains)-1] != "gui/501" {
+					t.Fatalf("expected rollback bootstrap to gui/501, got %v", bootstrappedDomains)
+				}
+			case "stop-legacy":
+				if err != nil || guiLoaded || userLoaded {
+					t.Fatalf("stop-legacy failed: err=%v guiLoaded=%t userLoaded=%t", err, guiLoaded, userLoaded)
+				}
+				if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+					t.Fatalf("plist still exists after stop-legacy: %v", statErr)
+				}
+			case "status-legacy":
+				if err == nil || errors.Is(err, unloaded) || !strings.Contains(stdout.String(), "旧版图形会话") {
+					t.Fatalf("expected legacy session warning, got err=%v out=%s", err, stdout.String())
+				}
+			case "status-duplicate":
+				if err == nil || errors.Is(err, unloaded) || !strings.Contains(stdout.String(), "旧版图形会话") {
+					t.Fatalf("expected duplicate legacy session warning, got err=%v out=%s", err, stdout.String())
+				}
+			}
+		})
+	}
+}

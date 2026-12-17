@@ -208,14 +208,47 @@ func TestAlerts(t *testing.T) {
 	if len(sent) != 5 || sent[4].Title != riskTitle {
 		t.Fatal(sent)
 	}
+	// Failed recovery marks state HEALTHY but preserves PendingRecovery for retry.
 	st.update(ctx, c, nil, now, func(context.Context, notification) error { return errors.New("bark down") }, nil)
-	if st.State != "HEALTHY" {
-		t.Fatal("failed recovery")
+	if st.State != "HEALTHY" || st.PendingRecovery == "" {
+		t.Fatal("failed recovery should stay healthy with pending retry", st)
 	}
-	st.update(ctx, c, fail, now, send, nil)
-	st.update(ctx, c, nil, now, send, nil)
-	if len(sent) != 5 {
-		t.Fatal("unneeded recovery")
+	// A subsequent healthy check delivers the pending recovery once and clears it.
+	st.update(ctx, c, nil, now.Add(time.Minute), send, nil)
+	if len(sent) != 6 || sent[5].Urgent || st.PendingRecovery != "" {
+		t.Fatal("pending recovery was not retried", st, sent)
+	}
+	// No duplicate recovery after PendingRecovery is cleared.
+	st.update(ctx, c, nil, now.Add(2*time.Minute), send, nil)
+	if len(sent) != 6 {
+		t.Fatal("duplicate recovery sent", sent)
+	}
+	// Unalerted single failure after healthy state does not emit a recovery notice.
+	st.update(ctx, c, fail, now.Add(3*time.Minute), send, nil)
+	st.update(ctx, c, nil, now.Add(4*time.Minute), send, nil)
+	if len(sent) != 6 {
+		t.Fatal("unneeded recovery", sent)
+	}
+	// Pending recovery survives a brief unalerted blip and still delivers on recovery.
+	st.update(ctx, c, verification, now.Add(5*time.Minute), send, nil)
+	st.update(ctx, c, nil, now.Add(6*time.Minute), func(context.Context, notification) error { return errors.New("bark down") }, nil)
+	st.update(ctx, c, fail, now.Add(7*time.Minute), send, nil)
+	st.update(ctx, c, nil, now.Add(8*time.Minute), send, nil)
+	if len(sent) != 8 || sent[7].Urgent || st.PendingRecovery != "" {
+		t.Fatal("pending recovery lost across brief unalerted blip", st, sent)
+	}
+	// A new alerted outage supersedes any stale PendingRecovery so recovery is sent only once for the new outage.
+	st.update(ctx, c, verification, now.Add(9*time.Minute), send, nil)
+	st.update(ctx, c, nil, now.Add(10*time.Minute), func(context.Context, notification) error { return errors.New("bark down") }, nil)
+	newFail := errors.New("new outage")
+	st.update(ctx, c, newFail, now.Add(11*time.Minute), send, nil)
+	st.update(ctx, c, newFail, now.Add(12*time.Minute), send, nil)
+	if st.PendingRecovery != "" {
+		t.Fatal("stale pending recovery was not cleared after new alert", st)
+	}
+	st.update(ctx, c, nil, now.Add(13*time.Minute), send, nil)
+	if len(sent) != 11 || !strings.Contains(sent[10].Body, "new outage") || st.PendingRecovery != "" {
+		t.Fatal("new outage recovery incorrect", st, sent)
 	}
 }
 
@@ -506,7 +539,7 @@ func TestProgressDestinationAndOrder(t *testing.T) {
 
 func TestNotificationCancellation(t *testing.T) {
 	t.Parallel()
-	for _, phase := range []string{"receipt", "recovery", "heartbeat"} {
+	for _, phase := range []string{"receipt", "recovery", "pending-recovery", "heartbeat"} {
 		t.Run(phase, func(t *testing.T) {
 			a, stdout, stderr := newTestApp(t)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -519,6 +552,9 @@ func TestNotificationCancellation(t *testing.T) {
 			if phase == "recovery" {
 				st.State = "UNHEALTHY"
 				st.Notified = 1
+			}
+			if phase == "pending-recovery" {
+				st.PendingRecovery = "教务系统查询已恢复正常。"
 			}
 			for name, v := range map[string]any{statusFile: st, cookieFile: map[string]string{"_WEU": "fake"}, cacheFile: map[string]string{"T|CS": "90"}} {
 				if err := saveJSON(a.path(name), v); err != nil {

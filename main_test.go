@@ -241,7 +241,7 @@ func TestPlist(t *testing.T) {
 	if err := xml.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"A &amp; B", "<integer>1200</integer>", "find-score</string><string>check", "FIND_SCORE_HOME", "RunAtLoad", label} {
+	for _, s := range []string{"A &amp; B", "<integer>1200</integer>", "find-score</string><string>check", "FIND_SCORE_HOME", "<key>LimitLoadToSessionType</key><string>Background</string>", "RunAtLoad", label} {
 		if !strings.Contains(string(data), s) {
 			t.Fatal(s)
 		}

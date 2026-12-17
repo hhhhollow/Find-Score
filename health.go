@@ -21,14 +21,15 @@ const (
 )
 
 type status struct {
-	State       string  `json:"status"`
-	LastSuccess string  `json:"last_success_at,omitempty"`
-	LastError   *string `json:"last_error"`
-	ErrorAt     string  `json:"last_error_at,omitempty"`
-	Failures    int     `json:"consecutive_failures"`
-	Notified    float64 `json:"last_error_notified_at"`
-	AlertKind   string  `json:"last_alert_type,omitempty"`
-	Account     string  `json:"account,omitempty"`
+	State           string  `json:"status"`
+	LastSuccess     string  `json:"last_success_at,omitempty"`
+	LastError       *string `json:"last_error"`
+	ErrorAt         string  `json:"last_error_at,omitempty"`
+	Failures        int     `json:"consecutive_failures"`
+	Notified        float64 `json:"last_error_notified_at"`
+	AlertKind       string  `json:"last_alert_type,omitempty"`
+	PendingRecovery string  `json:"pending_recovery,omitempty"`
+	Account         string  `json:"account,omitempty"`
 }
 
 func (a *app) readStatus() (status, bool, error) {
@@ -135,24 +136,40 @@ func (a *app) printHealthFor(interval int, username string) (bool, error) {
 	return ok, nil
 }
 
+func recoveryBody(lastErr *string, failures int) string {
+	body := "教务系统查询已恢复正常。"
+	if lastErr != nil {
+		first, _, _ := strings.Cut(*lastErr, "\n")
+		r := []rune(first)
+		body += "\n已恢复异常：" + string(r[:min(len(r), 80)])
+	}
+	if failures > 1 {
+		body += fmt.Sprintf("\n持续异常次数：%d 次", failures)
+	}
+	return body
+}
+
 func (st *status) update(ctx context.Context, c config, failure error, now time.Time, send func(context.Context, notification) error, logf func(string, ...any)) {
 	stamp := now.Format(time.DateTime)
 	if failure == nil {
+		body := ""
 		if st.State == "UNHEALTHY" && st.Notified > 0 {
-			body := "教务系统查询已恢复正常。"
-			if st.LastError != nil {
-				first, _, _ := strings.Cut(*st.LastError, "\n")
-				r := []rune(first)
-				body += "\n已恢复异常：" + string(r[:min(len(r), 80)])
-			}
-			if st.Failures > 1 {
-				body += fmt.Sprintf("\n持续异常次数：%d 次", st.Failures)
-			}
-			if err := send(ctx, notification{Title: "🟢 Find-Score 恢复正常", Body: body}); err != nil && logf != nil {
-				logf("恢复通知发送失败: %v", err)
+			body = recoveryBody(st.LastError, st.Failures)
+		} else if strings.TrimSpace(st.PendingRecovery) != "" {
+			body = st.PendingRecovery
+		}
+		pending := ""
+		if body != "" {
+			if err := send(ctx, notification{Title: "🟢 Find-Score 恢复正常", Body: body}); err != nil {
+				pending = body
+				if ctx.Err() == nil && logf != nil {
+					logf("恢复通知发送失败: %v", err)
+				}
+			} else if logf != nil {
+				logf("已发送恢复通知")
 			}
 		}
-		*st = status{State: "HEALTHY", LastSuccess: stamp, ErrorAt: st.ErrorAt, Account: st.Account}
+		*st = status{State: "HEALTHY", LastSuccess: stamp, ErrorAt: st.ErrorAt, Account: st.Account, PendingRecovery: pending}
 		return
 	}
 	if st.State != "UNHEALTHY" {
@@ -184,10 +201,11 @@ func (st *status) update(ctx context.Context, c config, failure error, now time.
 	if err := send(ctx, notification{Title: title, Body: body, Urgent: true}); err == nil {
 		st.Notified = seconds
 		st.AlertKind = kind
+		st.PendingRecovery = ""
 		if logf != nil {
 			logf("已发送异常告警")
 		}
-	} else if logf != nil {
+	} else if ctx.Err() == nil && logf != nil {
 		logf("异常告警发送失败: %v", err)
 	}
 }
