@@ -61,6 +61,21 @@ func (a *app) path(name string) string {
 	return filepath.Join(a.dir, name)
 }
 
+func (a *app) close() {
+	if a != nil && a.notifyClient != nil {
+		a.notifyClient.CloseIdleConnections()
+	}
+}
+
+func isPathError(err error) bool {
+	var pathErr *os.PathError
+	return errors.As(err, &pathErr) && !errors.Is(err, os.ErrNotExist)
+}
+
+func isWouldBlock(err error) bool {
+	return errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN)
+}
+
 func (a *app) logf(format string, args ...any) {
 	if a != nil && a.logger != nil {
 		a.logger.Printf(format, args...)
@@ -185,7 +200,7 @@ func (a *app) lock(ctx context.Context, wait time.Duration) (*os.File, error) {
 			}
 			continue
 		}
-		if !errors.Is(err, unix.EWOULDBLOCK) || !time.Now().Before(until) {
+		if !isWouldBlock(err) || !time.Now().Before(until) {
 			f.Close()
 			return nil, err
 		}
@@ -208,7 +223,7 @@ func (a *app) lock(ctx context.Context, wait time.Duration) (*os.File, error) {
 func (a *app) openLog() (func() error, error) {
 	path := a.path(logFile)
 	if info, err := os.Stat(path); err == nil && info.Size() >= 2<<20 {
-		if err = os.Rename(path+".1", path+".2"); err != nil && !os.IsNotExist(err) {
+		if err = os.Rename(path+".1", path+".2"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 		if err = os.Rename(path, path+".1"); err != nil {

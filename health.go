@@ -8,8 +8,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -19,6 +17,14 @@ const (
 	alertKindRisk  = "risk"
 	maxFutureSkew  = 5 * time.Minute
 )
+
+var statusTimeLayouts = []string{
+	time.DateTime,
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02T15:04:05.999999",
+	"2006-01-02T15:04:05",
+}
 
 type status struct {
 	State           string  `json:"status"`
@@ -35,7 +41,7 @@ type status struct {
 func (a *app) readStatus() (status, bool, error) {
 	var st status
 	err := readJSON(a.path(statusFile), &st)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return status{}, false, nil
 	}
 	if err != nil {
@@ -43,6 +49,9 @@ func (a *app) readStatus() (status, bool, error) {
 	}
 	if st.State != "HEALTHY" && st.State != "UNHEALTHY" {
 		return status{}, true, errors.New("健康状态文件缺少有效 status 字段")
+	}
+	if st.Failures < 0 {
+		return status{}, true, errors.New("健康状态文件包含无效连续失败次数")
 	}
 	return st, true, nil
 }
@@ -66,12 +75,20 @@ func (a *app) loadStatusForCheck() (status, error) {
 		}
 		return st, nil
 	}
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) && !os.IsNotExist(err) {
+	if isPathError(err) {
 		return status{}, err
 	}
 	a.logf("健康状态文件损坏，将重新建立记录")
 	return status{}, nil
+}
+
+func parseStatusTime(raw string) time.Time {
+	for _, layout := range statusTimeLayouts {
+		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 func (st status) health(interval int, now time.Time) (string, bool) {
@@ -82,13 +99,10 @@ func (st status) health(interval int, now time.Time) (string, bool) {
 	if state != "HEALTHY" && state != "UNHEALTHY" {
 		return "🔴 INVALID（无效状态：" + state + "）", false
 	}
-	var ts time.Time
-	for _, layout := range []string{time.DateTime, time.RFC3339, "2006-01-02T15:04:05"} {
-		if t, err := time.ParseInLocation(layout, st.LastSuccess, time.Local); err == nil {
-			ts = t
-			break
-		}
+	if interval <= 0 {
+		interval = defaultInterval
 	}
+	ts := parseStatusTime(st.LastSuccess)
 	if !ts.IsZero() && ts.Sub(now) > maxFutureSkew {
 		return fmt.Sprintf("🟡 INVALID（上次成功时间位于未来：%s）", st.LastSuccess), false
 	}
@@ -186,7 +200,9 @@ func (st *status) update(ctx context.Context, c config, failure error, now time.
 	escalated := risk && st.AlertKind != alertKindRisk
 	seconds := float64(now.Unix())
 	if st.Notified > 0 {
-		if !escalated && seconds-st.Notified < c.Cooldown*3600 {
+		elapsed := seconds - st.Notified
+		// Ignore far-future notified timestamps so clock skew cannot mute alerts indefinitely.
+		if !escalated && elapsed >= -maxFutureSkew.Seconds() && elapsed < c.Cooldown*3600 {
 			return
 		}
 	} else if !risk && st.Failures < c.Threshold {
@@ -216,7 +232,7 @@ func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 		wait = 15 * time.Second
 	}
 	f, err := a.lock(ctx, wait)
-	if errors.Is(err, unix.EWOULDBLOCK) {
+	if isWouldBlock(err) {
 		if manual {
 			fmt.Fprintln(a.stdout, "⏳ 后台正在查询中，请稍后再试")
 		}
@@ -272,13 +288,16 @@ func (a *app) check(ctx context.Context, c config, manual, always bool) error {
 		return err
 	}
 	if c.Heartbeat != "" {
-		u, _ := url.Parse(c.Heartbeat)
+		host := ""
+		if u, parseErr := url.Parse(c.Heartbeat); parseErr == nil {
+			host = u.Hostname()
+		}
 		if hbErr := a.deliver(ctx, c.Heartbeat, nil); hbErr == nil {
-			a.logf("已发送外部心跳 (%s)", u.Hostname())
+			a.logf("已发送外部心跳 (%s)", host)
 		} else if ctx.Err() != nil {
 			return ctx.Err()
 		} else {
-			a.logf("外部心跳发送失败 (%s): %v", u.Hostname(), hbErr)
+			a.logf("外部心跳发送失败 (%s): %v", host, hbErr)
 		}
 	}
 	if manual {

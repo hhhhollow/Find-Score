@@ -4,12 +4,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"strings"
 
 	"github.com/emmansun/gmsm/sm2"
 )
 
 func encryptSM2(password, key string) (string, error) {
-	raw, err := base64.StdEncoding.Strict().DecodeString(key)
+	raw, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(key))
 	if err != nil || password == "" {
 		return "", errors.New("SM2 公钥或密码无效")
 	}

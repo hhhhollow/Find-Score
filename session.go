@@ -16,25 +16,32 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 const (
-	sso       = "https://sso.bistu.edu.cn"
-	jwHost    = "jwxt.bistu.edu.cn"
-	jw        = "https://" + jwHost
-	appURL    = jw + "/jwapp/sys/cjzhcxapp"
-	listURL   = appURL + "/modules/wdcj/cxwdcj.do"
-	loginURL  = sso + "/login?service=https%3A%2F%2Fjwxt.bistu.edu.cn%2Fjwapp%2Fsys%2Fyjsrzfwapp%2FbistuLogin%2FcasLogin.do"
-	submitURL = sso + "/username-password/login"
+	sso                = "https://sso.bistu.edu.cn"
+	jwHost             = "jwxt.bistu.edu.cn"
+	jw                 = "https://" + jwHost
+	appURL             = jw + "/jwapp/sys/cjzhcxapp"
+	listURL            = appURL + "/modules/wdcj/cxwdcj.do"
+	loginURL           = sso + "/login?service=https%3A%2F%2Fjwxt.bistu.edu.cn%2Fjwapp%2Fsys%2Fyjsrzfwapp%2FbistuLogin%2FcasLogin.do"
+	submitURL          = sso + "/username-password/login"
+	schoolTimeout      = 20 * time.Second
+	maxSchoolBodyBytes = 8 << 20
+	maxRedirects       = 10
+	gradePageSize      = 200
+	maxGradePages      = 100
 )
 
 var (
 	expired         = errors.New("教务系统会话已失效")
 	accountMismatch = errors.New("当前会话学号与配置不匹配")
 	verification    = errors.New("教务系统触发风控验证，请在浏览器登录后执行 find-score cookie -i")
+	errTLSVerify    = errors.New("TLS 证书校验失败")
 )
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -49,6 +56,12 @@ func isRedirect(code int) bool {
 }
 
 func isPermanentTLSErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errTLSVerify) {
+		return true
+	}
 	var unknown x509.UnknownAuthorityError
 	var invalid x509.CertificateInvalidError
 	var hostErr x509.HostnameError
@@ -65,6 +78,9 @@ func isPermanentTLSErr(err error) bool {
 }
 
 func safeNetErr(err error) string {
+	if err == nil {
+		return ""
+	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
 		err = ue.Err
@@ -87,14 +103,18 @@ func safeNetErr(err error) string {
 		return "请求超时"
 	}
 	if isPermanentTLSErr(err) {
-		return "TLS 证书校验失败"
+		return errTLSVerify.Error()
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return "连接被对端关闭"
 	}
-	var errno unix.Errno
-	if errors.As(err, &errno) {
-		return errno.Error()
+	var sysErrno syscall.Errno
+	if errors.As(err, &sysErrno) {
+		return sysErrno.Error()
+	}
+	var unixErrno unix.Errno
+	if errors.As(err, &unixErrno) {
+		return unixErrno.Error()
 	}
 	return fmt.Sprintf("%T", err)
 }
@@ -115,7 +135,7 @@ func (a *app) newSession(cookies []cookie) *session {
 	return &session{
 		Client: &http.Client{
 			Jar:           newJar(cookies),
-			Timeout:       20 * time.Second,
+			Timeout:       schoolTimeout,
 			Transport:     schoolTransport(caPath),
 			CheckRedirect: noRedirect,
 		},
@@ -133,19 +153,19 @@ func (s *session) request(ctx context.Context, raw string, body []byte, follow b
 			attempts, kind = 1, "application/json"
 		}
 	}
-	for redirects := 0; redirects <= 10; redirects++ {
+	for redirects := 0; redirects <= maxRedirects; redirects++ {
 		u, err := url.Parse(raw)
 		if err != nil || !trusted(u) {
 			return nil, nil, errors.New("已拒绝非 BISTU HTTPS 地址")
 		}
 		var resp *http.Response
 		var data []byte
-		for n := 0; n < attempts; n++ {
+		for n := range attempts {
 			if err := ctx.Err(); err != nil {
 				return nil, nil, err
 			}
 			if n > 0 {
-				if sleepErr := sleepCtx(ctx, time.Second); sleepErr != nil {
+				if sleepErr := sleepCtx(ctx, time.Second<<(n-1)); sleepErr != nil {
 					return nil, nil, sleepErr
 				}
 			}
@@ -165,24 +185,33 @@ func (s *session) request(ctx context.Context, raw string, body []byte, follow b
 			}
 			resp, err = s.Do(req)
 			if err == nil {
-				data, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20+1))
+				data, err = io.ReadAll(io.LimitReader(resp.Body, maxSchoolBodyBytes+1))
 				resp.Body.Close()
-				if ctx.Err() != nil {
-					return nil, nil, ctx.Err()
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, nil, ctxErr
 				}
-				if len(data) > 8<<20 {
+				if errors.Is(err, context.Canceled) {
+					return nil, nil, context.Canceled
+				}
+				if len(data) > maxSchoolBodyBytes {
 					return nil, nil, errors.New("教务系统响应过大")
 				}
 				if err == nil && (resp.StatusCode < 502 || resp.StatusCode > 504) {
 					break
 				}
-			} else if errors.Is(err, context.Canceled) || isPermanentTLSErr(err) {
+			} else if ctx.Err() != nil || errors.Is(err, context.Canceled) || isPermanentTLSErr(err) {
 				break
 			}
 		}
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, ctxErr
+			}
 			if errors.Is(err, context.Canceled) {
 				return nil, nil, context.Canceled
+			}
+			if isPermanentTLSErr(err) {
+				return nil, nil, fmt.Errorf("访问 %s 失败: %w", u.Hostname(), errTLSVerify)
 			}
 			return nil, nil, fmt.Errorf("访问 %s 失败: %s", u.Hostname(), safeNetErr(err))
 		}
@@ -238,8 +267,9 @@ func (r ssoReply) risk() bool {
 	if truth(r.Data.Captcha) || truth(r.Data.MFA) {
 		return true
 	}
-	for _, word := range []string{"验证码", "滑动", "人机", "二次验证", "MFA", "设备"} {
-		if strings.Contains(r.Msg, word) {
+	msg := strings.ToLower(r.Msg)
+	for _, word := range []string{"验证码", "滑动", "人机", "二次验证", "mfa", "设备"} {
+		if strings.Contains(msg, word) {
 			return true
 		}
 	}
@@ -308,7 +338,7 @@ func (s *session) renew(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	if consumeErr := s.consume(ctx, loc.String()); consumeErr != nil {
-		if errors.Is(consumeErr, context.Canceled) {
+		if ctx.Err() != nil || errors.Is(consumeErr, context.Canceled) || isPermanentTLSErr(consumeErr) {
 			return false, consumeErr
 		}
 		return false, nil
@@ -346,19 +376,28 @@ func (s *session) passwordLogin(ctx context.Context, c config) error {
 	if err != nil {
 		return err
 	}
-	if r.StatusCode/100 != 2 || json.Unmarshal(data, &rules) != nil || rules.Code != 200 {
+	if r.StatusCode/100 != 2 {
+		return fmt.Errorf("获取 SSO 公钥失败 (HTTP %d)", r.StatusCode)
+	}
+	if json.Unmarshal(data, &rules) != nil || rules.Code != 200 {
 		return errors.New("获取 SSO 公钥失败")
 	}
 	cipher, err := encryptSM2(c.JWXT.Password, rules.Data.Encrypt.PublicKey)
 	if err != nil {
 		return err
 	}
-	body, _ := json.Marshal(map[string]string{"username": c.JWXT.Username, "password": cipher, "flowKey": handshake.Data.FlowKey})
+	body, err := json.Marshal(map[string]string{"username": c.JWXT.Username, "password": cipher, "flowKey": handshake.Data.FlowKey})
+	if err != nil {
+		return errors.New("构造 SSO 登录请求失败")
+	}
 	r, data, err = s.request(ctx, submitURL, body, false)
 	if err != nil {
 		return err
 	}
 	if json.Unmarshal(data, &reply) != nil {
+		if r.StatusCode/100 != 2 {
+			return fmt.Errorf("SSO 登录失败 (HTTP %d)", r.StatusCode)
+		}
 		return errors.New("SSO 登录响应无效")
 	}
 	if r.StatusCode/100 != 2 || reply.Code != 666666 {
@@ -456,21 +495,30 @@ func parsePageRowsForUser(p apiReply, expectedUser string) ([]grade, error) {
 		id, okID := scalarText(r["WID"])
 		rawScore, hasScore := r["XSZCJ"]
 		score, okScore := scalarText(rawScore)
-		if !okTerm || !okNo || !okName || !okCredit || !okID || !hasScore || rawScore == nil || !okScore || strings.TrimSpace(score) == "" {
+		score = strings.TrimSpace(score)
+		if !okTerm || !okNo || !okName || !okCredit || !okID || !hasScore || rawScore == nil || !okScore || score == "" {
 			return nil, errors.New("成绩行缺少有效成绩字段或格式异常")
 		}
-		if strings.TrimSpace(no) == "" && strings.TrimSpace(id) == "" && strings.TrimSpace(name) == "" {
+		term = strings.TrimSpace(term)
+		no = strings.TrimSpace(no)
+		name = strings.TrimSpace(name)
+		credit = strings.TrimSpace(credit)
+		id = strings.TrimSpace(id)
+		if no == "" && id == "" && name == "" {
 			return nil, errors.New("成绩行缺少课程标识")
 		}
-		g := grade{
-			Term: term, No: no, Name: name,
-			Score: score, Credit: credit, ID: id,
-			Items: truth(r["FXCJ"]),
+		if name == "" {
+			name = "未知课程"
 		}
-		if g.Name == "" {
-			g.Name = "未知课程"
-		}
-		grades = append(grades, g)
+		grades = append(grades, grade{
+			Term:   term,
+			No:     no,
+			Name:   name,
+			Score:  score,
+			Credit: credit,
+			ID:     id,
+			Items:  truth(r["FXCJ"]),
+		})
 	}
 	return grades, nil
 }
@@ -482,8 +530,9 @@ func (s *session) pages(ctx context.Context) ([]grade, error) {
 func (s *session) pagesForUser(ctx context.Context, expectedUser string) ([]grade, error) {
 	var grades []grade
 	seen := map[string]bool{}
-	for page := 1; page <= 100; page++ {
-		p, err := s.query(ctx, listURL, url.Values{"pageSize": {"200"}, "pageNumber": {strconv.Itoa(page)}})
+	pageSize := strconv.Itoa(gradePageSize)
+	for page := 1; page <= maxGradePages; page++ {
+		p, err := s.query(ctx, listURL, url.Values{"pageSize": {pageSize}, "pageNumber": {strconv.Itoa(page)}})
 		if err != nil {
 			return nil, err
 		}
@@ -491,13 +540,13 @@ func (s *session) pagesForUser(ctx context.Context, expectedUser string) ([]grad
 		if err != nil {
 			return nil, err
 		}
-		signature := make([][4]string, 0, len(pageGrades))
-		for _, g := range pageGrades {
-			signature = append(signature, [4]string{g.ID, g.No, g.Term, g.Score})
-		}
 		grades = append(grades, pageGrades...)
-		if len(pageGrades) < 200 {
+		if len(pageGrades) < gradePageSize {
 			return grades, nil
+		}
+		signature := make([][5]string, 0, len(pageGrades))
+		for _, g := range pageGrades {
+			signature = append(signature, [5]string{g.ID, g.No, g.Term, g.Name, g.Score})
 		}
 		key, _ := json.Marshal(signature)
 		if seen[string(key)] {
@@ -505,7 +554,7 @@ func (s *session) pagesForUser(ctx context.Context, expectedUser string) ([]grad
 		}
 		seen[string(key)] = true
 	}
-	return nil, errors.New("成绩列表超过 100 页")
+	return nil, fmt.Errorf("成绩列表超过 %d 页", maxGradePages)
 }
 
 func (s *session) details(ctx context.Context, g *grade) error {
@@ -526,11 +575,16 @@ func (s *session) details(ctx context.Context, g *grade) error {
 		return nil
 	}
 	for _, item := range p.Datas.Details.ItemScores {
+		val, ok := scalarText(item["value"])
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
 		switch item["code"] {
 		case "PSCJ":
-			g.Usual = text(item["value"])
+			g.Usual = val
 		case "QMCJ":
-			g.Final = text(item["value"])
+			g.Final = val
 		}
 	}
 	return nil
@@ -545,9 +599,19 @@ func (s *session) persistRefreshedCookies() {
 	}
 }
 
+func (s *session) hasCookiesFor(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(s.jar().Cookies(u), func(c *http.Cookie) bool {
+		return c.Value != ""
+	})
+}
+
 func (s *session) fetch(ctx context.Context, c config) ([]grade, error) {
 	raw, err := os.ReadFile(s.app.path(cookieFile))
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	var cs []cookie
@@ -560,7 +624,7 @@ func (s *session) fetch(ctx context.Context, c config) ([]grade, error) {
 	}
 	s.Jar = newJar(cs)
 	user := c.JWXT.Username
-	if len(cs) > 0 {
+	if s.hasCookiesFor(listURL) {
 		gs, err := s.pagesForUser(ctx, user)
 		if err == nil {
 			s.persistRefreshedCookies()
@@ -571,7 +635,7 @@ func (s *session) fetch(ctx context.Context, c config) ([]grade, error) {
 			_ = os.Remove(s.app.path(cookieFile))
 			s.Jar = newJar(nil)
 		} else if !errors.Is(err, expired) {
-			return gs, err
+			return nil, err
 		}
 	}
 	renewed, err := s.renew(ctx)
@@ -587,7 +651,7 @@ func (s *session) fetch(ctx context.Context, c config) ([]grade, error) {
 			return gs, nil
 		}
 		if !errors.Is(err, expired) && !errors.Is(err, accountMismatch) {
-			return gs, err
+			return nil, err
 		}
 		// TGC renewal produced a session that cannot query grades for this user; drop stale cookies and fall back once to full login when credentials are present.
 		_ = os.Remove(s.app.path(cookieFile))
@@ -608,5 +672,5 @@ func (s *session) fetch(ctx context.Context, c config) ([]grade, error) {
 	if errors.Is(err, expired) {
 		return nil, fmt.Errorf("重新登录后%w", expired)
 	}
-	return gs, err
+	return nil, err
 }

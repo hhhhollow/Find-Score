@@ -242,3 +242,56 @@ func TestLegacyPreflightAndCookieImportPreserveOwner(t *testing.T) {
 		t.Fatalf("cookie -i quarantined verified legacy cache: %q (%v)", string(got), err)
 	}
 }
+
+func TestAccountRefactorRegressions(t *testing.T) {
+	t.Parallel()
+
+	// Conflict between root cookie and target archive must fail before creating .accounts/.current.
+	a, _, _ := newTestApp(t)
+	if err := atomicWrite(a.path(cookieFile), []byte(`{"_WEU":"root"}`)); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(a.path(accountsDir), accountID("A"))
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(filepath.Join(target, cookieFile), []byte(`{"_WEU":"archived"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.switchAccount(t.Context(), "A", false); err == nil {
+		t.Fatal("expected duplicate file conflict error")
+	}
+	if _, err := os.Stat(filepath.Join(a.path(accountsDir), ".current")); !os.IsNotExist(err) {
+		t.Fatalf("failed preflight wrote .current: %v", err)
+	}
+
+	// Symlink at .accounts/.current is rejected.
+	a2, _, _ := newTestApp(t)
+	if err := os.MkdirAll(a2.path(accountsDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	realFile := a2.path("real_owner")
+	if err := atomicWrite(realFile, []byte(accountID("A")+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realFile, filepath.Join(a2.path(accountsDir), ".current")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a2.currentAccountOwner(); err == nil {
+		t.Fatal("symlink .current was accepted")
+	}
+
+	// Whitespace-padded username matches XH in verifyLegacyAccount.
+	a3, _, _ := newTestApp(t)
+	if err := atomicWrite(a3.path(cookieFile), []byte(`{"_WEU":"valid"}`)); err != nil {
+		t.Fatal(err)
+	}
+	a3.schoolClient = func(cs []cookie) *session {
+		return &session{app: a3, Client: &http.Client{Jar: newJar(cs), Transport: transport(func(r *http.Request) (*http.Response, error) {
+			return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"XH":"B","XNXQDM":"T","KCH":"CS","XSZCJ":"90"}]}}}`), nil
+		})}}
+	}
+	if ok, err := a3.verifyLegacyAccount(t.Context(), " B "); err != nil || !ok {
+		t.Fatalf("padded username failed legacy verification: ok=%t err=%v", ok, err)
+	}
+}

@@ -37,15 +37,20 @@ func mask(s string) string {
 	return string(r[:prefix]) + strings.Repeat("*", n-prefix-2) + string(r[n-2:])
 }
 
+func displayHTTPSHost(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		return "https://" + u.Host
+	}
+	return "https://"
+}
+
 func (a *app) showConfig(c config) error {
 	b := c.Bark
 	fmt.Fprintf(a.stdout, "配置状态: 有效\n学号: %s\n查询间隔: %d 分钟\n告警冷却: %g 小时\n告警阈值: 连续失败 %d 次\n",
 		mask(c.JWXT.Username), c.Interval, c.Cooldown, c.Threshold)
-	u, _ := url.Parse(b.Server)
-	fmt.Fprintf(a.stdout, "Bark: https://%s | %s | %s\n", u.Host, b.Group, b.Sound)
+	fmt.Fprintf(a.stdout, "Bark: %s | %s | %s\n", displayHTTPSHost(b.Server), b.Group, b.Sound)
 	if c.Heartbeat != "" {
-		h, _ := url.Parse(c.Heartbeat)
-		fmt.Fprintln(a.stdout, "外部心跳: https://"+h.Host)
+		fmt.Fprintln(a.stdout, "外部心跳:", displayHTTPSHost(c.Heartbeat))
 	}
 	for _, w := range c.Warnings {
 		fmt.Fprintln(a.stdout, "⚠️", w)
@@ -56,7 +61,7 @@ func (a *app) showConfig(c config) error {
 
 func (a *app) logs(n int) error {
 	data, err := os.ReadFile(a.path(logFile))
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintln(a.stdout, "暂无日志")
 		return nil
 	}
@@ -67,7 +72,8 @@ func (a *app) logs(n int) error {
 		fmt.Fprintln(a.stdout, "暂无日志")
 		return nil
 	}
-	content := strings.TrimRight(string(data), "\r\n")
+	content := strings.ReplaceAll(string(data), "\r\n", "\n")
+	content = strings.TrimRight(content, "\r\n")
 	lines := strings.Split(content, "\n")
 	if n > 0 && len(lines) > n {
 		lines = lines[len(lines)-n:]
@@ -85,6 +91,9 @@ func resolveExecutable() (string, error) {
 	}
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		return resolved, nil
+	}
+	if abs, err := filepath.Abs(exe); err == nil {
+		return abs, nil
 	}
 	return exe, nil
 }
@@ -157,6 +166,7 @@ func runWithApp(ctx context.Context, a *app, args []string) error {
 			return err
 		}
 		a = newApp(dir, exe)
+		defer a.close()
 	}
 	switch action {
 	case "start", "restart", "stop", "status", "render":

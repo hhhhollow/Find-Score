@@ -16,10 +16,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/emmansun/gmsm/sm2"
+	"golang.org/x/sys/unix"
 )
 
 type transport func(*http.Request) (*http.Response, error)
@@ -774,5 +776,121 @@ func TestQuotedCookiesAndRenewGuards(t *testing.T) {
 	})
 	if _, err := s2.renew(t.Context()); err == nil || loginHits != 1 {
 		t.Fatalf("renew swallowed permanent TLS error: err=%v hits=%d", err, loginHits)
+	}
+}
+
+func TestSafeNetErrAndSyscallErrno(t *testing.T) {
+	t.Parallel()
+	if got := safeNetErr(nil); got != "" {
+		t.Fatalf("safeNetErr(nil) = %q", got)
+	}
+	opRefused := &url.Error{
+		Op:  "Get",
+		URL: "https://jwxt.bistu.edu.cn/cas?ticket=SECRET",
+		Err: &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}},
+	}
+	if got := safeNetErr(opRefused); got != syscall.ECONNREFUSED.Error() || strings.Contains(got, "SECRET") || got == "*net.OpError" {
+		t.Fatalf("syscall.Errno not unwrapped cleanly: %q", got)
+	}
+	if got := safeNetErr(unix.EHOSTUNREACH); got != unix.EHOSTUNREACH.Error() {
+		t.Fatalf("unix.Errno mismatch: %q", got)
+	}
+	if got := safeNetErr(&net.DNSError{IsTimeout: true}); got != "DNS 解析超时" {
+		t.Fatalf("DNS timeout mismatch: %q", got)
+	}
+	if got := safeNetErr(io.ErrUnexpectedEOF); got != "连接被对端关闭" {
+		t.Fatalf("EOF mismatch: %q", got)
+	}
+	if got := safeNetErr(context.DeadlineExceeded); got != "请求超时" {
+		t.Fatalf("DeadlineExceeded mismatch: %q", got)
+	}
+}
+
+func TestSessionRefactorRegressions(t *testing.T) {
+	t.Parallel()
+
+	// Renew propagates permanent TLS error from consume instead of falling back to passwordLogin.
+	a, _, _ := newTestApp(t)
+	s := a.newSession([]cookie{{Name: "TGC", Value: "valid", Domain: ssoDomain, Path: "/", Secure: true}})
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/login" {
+			res := response(r, 302, "")
+			res.Header.Set("Location", jw+"/cas?ticket=t")
+			return res, nil
+		}
+		return nil, &url.Error{Op: "Get", URL: r.URL.String(), Err: x509.UnknownAuthorityError{}}
+	})
+	if ok, err := s.renew(t.Context()); ok || !isPermanentTLSErr(err) {
+		t.Fatalf("renew swallowed permanent TLS error from consume: ok=%t err=%v", ok, err)
+	}
+
+	// TGC-only cookie file skips guaranteed-401 probe to listURL and goes straight to /login renewal.
+	a2, _, _ := newTestApp(t)
+	if err := saveJSON(a2.path(cookieFile), []cookie{
+		{Name: "TGC", Value: "valid", Domain: ssoDomain, Path: "/", Secure: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listHits := 0
+	s2 := a2.newSession(nil)
+	s2.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/login":
+			res := response(r, 302, "")
+			res.Header.Set("Location", jw+"/cas?ticket=ok")
+			return res, nil
+		case "/cas":
+			res := response(r, 200, "")
+			res.Header.Set("Set-Cookie", "_WEU=fresh; Path=/")
+			return res, nil
+		case "/jwapp/sys/cjzhcxapp/*default/index.do":
+			return response(r, 200, ""), nil
+		case "/jwapp/sys/cjzhcxapp/modules/wdcj/cxwdcj.do":
+			listHits++
+			return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"XH":"u","KCH":"CS","KCM":"   ","XSZCJ":" 95 ","XF":" 3.0 "}]}}}`), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL.Path)
+			return nil, nil
+		}
+	})
+	gs, err := s2.fetch(t.Context(), config{JWXT: jwxtConfig{Username: "u", Password: "p"}})
+	if err != nil || listHits != 1 || len(gs) != 1 || gs[0].Name != "未知课程" || gs[0].Score != "95" || gs[0].Credit != "3.0" {
+		t.Fatalf("TGC-only fetch/trim regression: listHits=%d gs=%+v err=%v", listHits, gs, err)
+	}
+
+	// Case-insensitive MFA detection in ssoReply.risk().
+	if !(ssoReply{Msg: "需要mfa验证"}).risk() {
+		t.Fatal("lowercase mfa not detected as risk")
+	}
+
+	// Non-scalar details item values are skipped cleanly rather than formatted as map[...].
+	s3 := a2.newSession(nil)
+	s3.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(r, 200, `{"code":"0","datas":{"details":{"itemScores":[{"code":"PSCJ","value":{"nested":1}},{"code":"QMCJ","value":" 91 "}]}}}`), nil
+	})
+	g := grade{ID: "wid1", Items: true}
+	if err := s3.details(t.Context(), &g); err != nil || g.Usual != "" || g.Final != "91" {
+		t.Fatalf("details non-scalar regression: %+v (%v)", g, err)
+	}
+
+	// Non-2xx non-JSON submit failure reports HTTP status cleanly.
+	s4 := a2.newSession(nil)
+	s4.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/login":
+			res := response(r, 200, "")
+			res.Header.Add("Set-Cookie", "COOKIE_INFO="+url.PathEscape(`{"data":{"flowKey":"flow"}}`)+"; Path=/")
+			return res, nil
+		case "/api/reset/rules":
+			return response(r, 200, `{"code":200,"data":{"encrypt":{"publicKey":"BN6l0mvj55Fvvas/vgLD8/xYTA9Ni1+zsKivNpJJ1Scw7th3Wr3ZH/+GnF/rdULFRQR7Zs05t9Zz7z5MbQlvnm0="}}}`), nil
+		case "/username-password/login":
+			return response(r, 503, "<html>maintenance</html>"), nil
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+			return nil, nil
+		}
+	})
+	if err := s4.passwordLogin(t.Context(), config{JWXT: jwxtConfig{Username: "u", Password: "p"}}); err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("expected HTTP 503 diagnostic, got %v", err)
 	}
 }

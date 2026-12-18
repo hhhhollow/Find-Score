@@ -624,3 +624,69 @@ func TestSameCourseWithoutWID(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+func TestGradesAndHealthRefactorRegressions(t *testing.T) {
+	t.Parallel()
+
+	// Empty splitGradeMessages returns nil cleanly.
+	if msgs := splitGradeMessages(nil, nil, "", maxBarkBodyBytes); len(msgs) != 0 {
+		t.Fatalf("expected nil for empty messages, got %+v", msgs)
+	}
+
+	// Narrow continuation chunk preserves both continuation header and score transition.
+	items := []string{
+		strings.Repeat("课", 60) + "\n学期：大二\n总成绩：80 → 90",
+		strings.Repeat("程", 60) + "\n学期：大二\n总成绩：85 → 95",
+	}
+	msgs := splitGradeMessages(nil, items, "", 120)
+	if len(msgs) < 2 {
+		t.Fatalf("expected split chunks, got %d", len(msgs))
+	}
+	for i, m := range msgs {
+		if len(m.Body) > 120 || !utf8.ValidString(m.Body) {
+			t.Fatalf("chunk %d invalid: len=%d body=%q", i, len(m.Body), m.Body)
+		}
+	}
+	if !strings.Contains(msgs[1].Body, "（续）") || !strings.Contains(msgs[1].Body, "总成绩：85 → 95") {
+		t.Fatalf("continuation chunk lost header or score: %q", msgs[1].Body)
+	}
+
+	// Clock skew backward beyond maxFutureSkew does not permanently mute alerts.
+	now := time.Now()
+	c := config{Threshold: 1, Cooldown: 6}
+	st := status{State: "UNHEALTHY", Failures: 1, Notified: float64(now.Add(time.Hour).Unix()), AlertKind: alertKindError}
+	sent := 0
+	send := func(context.Context, notification) error {
+		sent++
+		return nil
+	}
+	st.update(t.Context(), c, errors.New("boom"), now, send, nil)
+	if sent != 1 {
+		t.Fatalf("far-future Notified muted alert indefinitely: sent=%d", sent)
+	}
+	// Small backward skew within maxFutureSkew still respects cooldown.
+	st.Notified = float64(now.Add(2 * time.Minute).Unix())
+	st.update(t.Context(), c, errors.New("boom"), now, send, nil)
+	if sent != 1 {
+		t.Fatalf("small clock jitter bypassed cooldown: sent=%d", sent)
+	}
+
+	// Negative consecutive_failures is rejected by readStatus and recovered by loadStatusForCheck.
+	a, _, _ := newTestApp(t)
+	if err := atomicWrite(a.path(statusFile), []byte(`{"status":"UNHEALTHY","consecutive_failures":-3}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.readStatus(); err == nil {
+		t.Fatal("readStatus accepted negative consecutive_failures")
+	}
+	recovered, err := a.loadStatusForCheck()
+	if err != nil || recovered.State != "" || recovered.Failures != 0 {
+		t.Fatalf("loadStatusForCheck failed to recover negative failures: %+v (%v)", recovered, err)
+	}
+
+	// health() guards interval <= 0 and parses fractional timestamps.
+	fresh := status{State: "HEALTHY", LastSuccess: now.UTC().Format(time.RFC3339Nano)}
+	if summary, ok := fresh.health(0, now); !ok || !strings.Contains(summary, "HEALTHY") {
+		t.Fatalf("health(0) mishandled fresh status: ok=%t summary=%q", ok, summary)
+	}
+}

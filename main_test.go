@@ -110,11 +110,11 @@ func TestConfig(t *testing.T) {
 		}
 	}
 	for field, invalid := range map[string][]any{
-		"interval_minutes":        {0, -1, 1.5, true, nil, "NaN", "Inf"},
-		"alert_failure_threshold": {0, -1, 1.5, true, nil, "invalid"},
-		"alert_cooldown_hours":    {0, -1, "-Inf", false, nil, "invalid", 1e308, maxCooldownHours + 1},
+		"interval_minutes":        {0, -1, 1.5, true, nil, "NaN", "Inf", "0x1p4", "1_0"},
+		"alert_failure_threshold": {0, -1, 1.5, true, nil, "invalid", "1_0"},
+		"alert_cooldown_hours":    {0, -1, "-Inf", false, nil, "invalid", 1e308, maxCooldownHours + 1, "0x1p2"},
 		"heartbeat_url":           {"", nil, 123, "http://a", "https://u:p@a", "https://a#f", "https://a/x y", "https://:443"},
-		"key":                     {"", "///", "a/b", "a?b", "#", nil},
+		"key":                     {"", "///", "a/b", "a?b", "#", "a b", "a\nb", nil},
 		"ttl":                     {-1, "5", false, nil, 1.5},
 		"server":                  {"http://a", "https://[", "https://:443", "https://a:abc", "https://a:65536", "https://a:0", "https://a?secret", "https://u@a", nil},
 	} {
@@ -694,5 +694,151 @@ func TestAccountSwitchIsolation(t *testing.T) {
 	stdout.Reset()
 	if err := a.run(context.Background(), []string{"cookie"}); err != nil || !strings.Contains(stdout.String(), "_WEU=true") {
 		t.Fatalf("account A archived cookie lost: err=%v out=%s", err, stdout.String())
+	}
+}
+
+func TestConfigPermissionsAndConfiguredUsername(t *testing.T) {
+	t.Parallel()
+	a, _, _ := newTestApp(t)
+	cfgPath := a.path(configFile)
+	valid := []byte(`{"jwxt":{"username":"2024012345","password":"pw"},"bark":{"key":"secret"}}`)
+	if err := os.WriteFile(cfgPath, valid, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(c.Warnings, "\n"), "chmod 600") {
+		t.Fatalf("expected loose permission warning, got %v", c.Warnings)
+	}
+	if err := os.Chmod(cfgPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = loadConfig(cfgPath)
+	if err != nil || len(c.Warnings) != 0 {
+		t.Fatalf("unexpected warnings for 0600 config: err=%v warnings=%v", err, c.Warnings)
+	}
+	for _, raw := range []string{`{"jwxt":null}`, `{}`, `null`} {
+		if err := atomicWrite(cfgPath, []byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.configuredUsername(); err == nil {
+			t.Fatalf("configuredUsername accepted %s", raw)
+		}
+	}
+}
+
+func TestCLIRefactorRegressions(t *testing.T) {
+	t.Parallel()
+	// mask covers short, boundary, and UTF-8 strings.
+	for _, tc := range []struct{ in, want string }{
+		{"", ""},
+		{"1234", "****"},
+		{"12345", "12*45"},
+		{"123456", "123*56"},
+		{"2024012345", "2024****45"},
+		{"学生202401", "学生20**01"},
+	} {
+		if got := mask(tc.in); got != tc.want {
+			t.Errorf("mask(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// logs normalizes CRLF line endings cleanly.
+	a, stdout, _ := newTestApp(t)
+	if err := atomicWrite(a.path(logFile), []byte("line1\r\nline2\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if got := runOut(t, a, stdout, "logs"); got != "line1\nline2\n" {
+		t.Fatalf("logs did not normalize CRLF: %q", got)
+	}
+
+	// test-notify command succeeds and fails cleanly.
+	if err := atomicWrite(a.path(configFile), []byte(`{"jwxt":{"username":"2024012345","password":"pw"},"bark":{"key":"TEST_KEY","server":"https://notify.test"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	failPush := false
+	a.notifyClient = &http.Client{CheckRedirect: noRedirect, Transport: transport(func(r *http.Request) (*http.Response, error) {
+		if failPush {
+			return response(r, 400, ""), nil
+		}
+		return response(r, 200, `{"code":200}`), nil
+	})}
+	if got := runOut(t, a, stdout, "test-notify"); !strings.Contains(got, "发送成功") {
+		t.Fatalf("unexpected test-notify output: %q", got)
+	}
+	failPush = true
+	if err := a.run(context.Background(), []string{"test-notify"}); err == nil || strings.Contains(err.Error(), "TEST_KEY") {
+		t.Fatalf("unexpected test-notify error: %v", err)
+	}
+
+	// cookie summary treats empty _WEU/GS_SESSIONID values as absent.
+	if err := atomicWrite(a.path(cookieFile), []byte(`{"_WEU":"","GS_SESSIONID":"sid"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := runOut(t, a, stdout, "cookie"); !strings.Contains(got, "_WEU=false, GS_SESSIONID=true") {
+		t.Fatalf("empty _WEU reported as present: %q", got)
+	}
+
+	// readCookieInput with stdinIsTTY=true and non-file reader falls back safely to stream reading.
+	a.stdinIsTTY = true
+	a.stdin = strings.NewReader("_WEU=stream-fallback")
+	raw, err := a.readCookieInput(context.Background())
+	if err != nil || string(raw) != "_WEU=stream-fallback" {
+		t.Fatalf("non-file TTY fallback failed: raw=%q err=%v", string(raw), err)
+	}
+}
+
+func TestDeliverDeadlineAndMalformedReplies(t *testing.T) {
+	t.Parallel()
+	a, _, _ := newTestApp(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	hits := 0
+	a.notifyClient = &http.Client{CheckRedirect: noRedirect, Transport: transport(func(r *http.Request) (*http.Response, error) {
+		hits++
+		return nil, context.DeadlineExceeded
+	})}
+	c := config{Bark: barkConfig{Server: "https://notify.test", Key: "SECRET_KEY"}}
+	err := a.send(ctx, c, notification{Title: "t", Body: "b"})
+	if !errors.Is(err, context.DeadlineExceeded) || hits > 1 || strings.Contains(err.Error(), "SECRET_KEY") {
+		t.Fatalf("expired caller context mishandled: err=%v hits=%d", err, hits)
+	}
+
+	// Oversized and invalid JSON replies are rejected without leaking key.
+	for name, body := range map[string]string{
+		"invalid-json": "not-json",
+		"oversized":    strings.Repeat("a", maxNotifyReplyBytes+10),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			a2, _, _ := newTestApp(t)
+			a2.notifyClient = &http.Client{CheckRedirect: noRedirect, Transport: transport(func(r *http.Request) (*http.Response, error) {
+				return response(r, 200, body), nil
+			})}
+			if err := a2.send(context.Background(), c, notification{Title: "t", Body: "b"}); err == nil || strings.Contains(err.Error(), "SECRET_KEY") {
+				t.Fatalf("bad bark reply accepted or leaked key: err=%v", err)
+			}
+		})
+	}
+}
+
+func TestRuntimeDirTildeExpansion(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip(err)
+	}
+	t.Setenv("FIND_SCORE_HOME", "~")
+	if got, err := runtimeDir("/nonexistent/find-score"); err != nil || got != home {
+		t.Fatalf("runtimeDir(~) = %q (%v), want %q", got, err, home)
+	}
+	t.Setenv("FIND_SCORE_HOME", "~/Find-Score-Custom")
+	want := filepath.Join(home, "Find-Score-Custom")
+	if got, err := runtimeDir("/nonexistent/find-score"); err != nil || got != want {
+		t.Fatalf("runtimeDir(~/...) = %q (%v), want %q", got, err, want)
 	}
 }

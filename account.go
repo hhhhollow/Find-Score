@@ -34,7 +34,7 @@ func validAccountID(id string) bool {
 
 func checkAccountDir(path string) error {
 	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -52,14 +52,23 @@ func (a *app) currentAccountOwner() (string, error) {
 		return "", err
 	}
 	var owner string
-	data, err := os.ReadFile(filepath.Join(dir, ".current"))
-	if err == nil {
+	marker := filepath.Join(dir, ".current")
+	info, statErr := os.Lstat(marker)
+	switch {
+	case statErr == nil:
+		if !info.Mode().IsRegular() {
+			return "", errors.New("账号归属标记无效，请检查 .accounts/.current")
+		}
+		data, err := os.ReadFile(marker)
+		if err != nil {
+			return "", err
+		}
 		owner = strings.TrimSpace(string(data))
 		if owner != unassigned && !validAccountID(owner) {
 			return "", errors.New("账号归属标记损坏，请检查 .accounts/.current")
 		}
-	} else if !os.IsNotExist(err) {
-		return "", err
+	case !errors.Is(statErr, os.ErrNotExist):
+		return "", statErr
 	}
 	return statusOwner(a.dir, owner)
 }
@@ -71,8 +80,7 @@ func statusOwner(dir, owner string) (string, error) {
 		Account string `json:"account"`
 	}
 	err := readJSON(filepath.Join(dir, statusFile), &st)
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) && !os.IsNotExist(err) {
+	if isPathError(err) {
 		return "", err
 	}
 	if err == nil && st.Account != "" {
@@ -102,7 +110,7 @@ func planAccountMove(from, to string) ([]string, error) {
 	for _, name := range accountFiles {
 		src := filepath.Join(from, name)
 		info, err := os.Lstat(src)
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
@@ -115,7 +123,7 @@ func planAccountMove(from, to string) ([]string, error) {
 			dst := filepath.Join(to, name)
 			if _, err := os.Lstat(dst); err == nil {
 				return nil, fmt.Errorf("账号数据存在两份，已保留原文件: %s 和 %s", src, dst)
-			} else if !os.IsNotExist(err) {
+			} else if !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 		}
@@ -140,8 +148,12 @@ func moveAccountFiles(from, to string) error {
 // Only the old session can establish who owns an unmarked history. A successful
 // password login for the new config would prove nothing about the old snapshot.
 func (a *app) verifyLegacyAccount(ctx context.Context, username string) (bool, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return false, nil
+	}
 	raw, err := os.ReadFile(a.path(cookieFile))
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
@@ -178,11 +190,69 @@ func (a *app) hasAccountHistory() (bool, error) {
 	for _, name := range []string{cacheFile, statusFile, progressFile} {
 		if _, err := os.Lstat(a.path(name)); err == nil {
 			return true, nil
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return false, err
 		}
 	}
 	return false, nil
+}
+
+func (a *app) resolveSwitchOwner(ctx context.Context, username, owner string, verifyLegacy bool) (string, error) {
+	if owner != "" {
+		return owner, nil
+	}
+	history, err := a.hasAccountHistory()
+	if err != nil || !history {
+		return "", err
+	}
+	verified := false
+	if verifyLegacy {
+		verified, err = a.verifyLegacyAccount(ctx, username)
+		if err != nil {
+			return "", err
+		}
+	}
+	if !verified {
+		return unassigned, nil
+	}
+	return "", nil
+}
+
+func (a *app) archiveCurrentAccount(dir, owner string) error {
+	archive := filepath.Join(dir, owner)
+	if err := checkAccountDir(archive); err != nil {
+		return err
+	}
+	pending, err := planAccountMove(a.dir, archive)
+	if err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(archive, 0700); err != nil {
+		return err
+	}
+	// Persist even a status-derived identity before moving status.json.
+	if err := a.setAccountOwner(owner); err != nil {
+		return err
+	}
+	for _, name := range pending {
+		if err := os.Rename(filepath.Join(a.dir, name), filepath.Join(archive, name)); err != nil {
+			return err
+		}
+	}
+	if owner == unassigned {
+		const msg = "无法确认旧数据归属，将保留至 .accounts/unassigned 并重新建立基线"
+		if a.logger != nil {
+			a.logf(msg)
+		} else if a.stderr != nil {
+			fmt.Fprintln(a.stderr, "⚠️", msg)
+		}
+	} else {
+		a.logf("已隔离原账号数据")
+	}
+	return nil
 }
 
 // Called under the runtime lock. Update the marker only when the root is
@@ -191,6 +261,7 @@ func (a *app) switchAccount(ctx context.Context, username string, verifyLegacy b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	username = strings.TrimSpace(username)
 	want := accountID(username)
 	if want == "" {
 		return nil
@@ -210,68 +281,28 @@ func (a *app) switchAccount(ctx context.Context, username string, verifyLegacy b
 	if _, err := planAccountMove(target, ""); err != nil {
 		return err
 	}
-	if owner == "" {
-		history, err := a.hasAccountHistory()
-		if err != nil {
-			return err
-		}
-		if history {
-			verified := false
-			if verifyLegacy {
-				verified, err = a.verifyLegacyAccount(ctx, username)
-				if err != nil {
-					return err
-				}
-			}
-			if !verified {
-				owner = unassigned
-			}
-		}
+	owner, err = a.resolveSwitchOwner(ctx, username, owner, verifyLegacy)
+	if err != nil {
+		return err
 	}
 	if owner != "" && owner != want {
-		archive := filepath.Join(dir, owner)
-		if err := checkAccountDir(archive); err != nil {
+		if err := a.archiveCurrentAccount(dir, owner); err != nil {
 			return err
 		}
-		pending, err := planAccountMove(a.dir, archive)
-		if err != nil {
-			return err
-		}
-		if len(pending) > 0 {
-			if err := os.MkdirAll(archive, 0700); err != nil {
-				return err
-			}
-			// Persist even a status-derived identity before moving status.json.
-			if err := a.setAccountOwner(owner); err != nil {
-				return err
-			}
-			for _, name := range pending {
-				if err := os.Rename(filepath.Join(a.dir, name), filepath.Join(archive, name)); err != nil {
-					return err
-				}
-			}
-			if owner == unassigned {
-				const msg = "无法确认旧数据归属，将保留至 .accounts/unassigned 并重新建立基线"
-				if a.logger != nil {
-					a.logf(msg)
-				} else if a.stderr != nil {
-					fmt.Fprintln(a.stderr, "⚠️", msg)
-				}
-			} else {
-				a.logf("已隔离原账号数据")
-			}
-		}
+	} else if _, err := planAccountMove(target, a.dir); err != nil {
+		// Verify restoring target will not collide with active files before updating .current.
+		return err
 	}
-	_, markerErr := os.Stat(filepath.Join(dir, ".current"))
-	if markerErr != nil && !os.IsNotExist(markerErr) {
+	_, markerErr := os.Lstat(filepath.Join(dir, ".current"))
+	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
 		return markerErr
 	}
-	if owner != want || os.IsNotExist(markerErr) {
+	if owner != want || errors.Is(markerErr, os.ErrNotExist) {
 		if err := a.setAccountOwner(want); err != nil {
 			return err
 		}
 	}
-	if _, err := os.Lstat(target); os.IsNotExist(err) {
+	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err

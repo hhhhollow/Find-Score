@@ -217,3 +217,75 @@ func TestSystemVerifyAttemptsAIAAndTLSErrorClassification(t *testing.T) {
 		t.Fatalf("CertificateVerificationError misclassified: %q", safeNetErr(cve))
 	}
 }
+
+func TestTLSRefactorRegressions(t *testing.T) {
+	t.Parallel()
+	// BasicConstraintsValid=false rejects CA even if IsCA is true.
+	if intermediate(&x509.Certificate{IsCA: true, BasicConstraintsValid: false, RawSubject: []byte("a"), RawIssuer: []byte("b"), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}) {
+		t.Fatal("accepted CA with BasicConstraintsValid=false")
+	}
+	if intermediate(nil) || missingAuthority(nil, nil) {
+		t.Fatal("nil guard failed")
+	}
+
+	// Expired leaf must not trigger AIA even with custom non-nil roots (Linux UnknownAuthorityError path).
+	k1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	rootTpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "r"}, IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-3 * time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	rootDER, _ := x509.CreateCertificate(rand.Reader, rootTpl, rootTpl, &k1.PublicKey, k1)
+	root, _ := x509.ParseCertificate(rootDER)
+
+	k2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	interTpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "i"}, IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-3 * time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	interDER, _ := x509.CreateCertificate(rand.Reader, interTpl, root, &k2.PublicKey, k1)
+	inter, _ := x509.ParseCertificate(interDER)
+
+	k3, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafTpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(3),
+		Subject:               pkix.Name{CommonName: jwHost},
+		DNSNames:              []string{jwHost},
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IssuingCertificateURL: []string{"http://issuer.test/i"},
+		NotBefore:             time.Now().Add(-2 * time.Hour),
+		NotAfter:              time.Now().Add(-time.Hour),
+	}
+	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTpl, inter, &k3.PublicKey, k2)
+	expLeaf, _ := x509.ParseCertificate(leafDER)
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	calls := 0
+	if err := verifyChain(tls.ConnectionState{ServerName: jwHost, PeerCertificates: []*x509.Certificate{expLeaf}}, roots, "", func(context.Context, string) []*x509.Certificate {
+		calls++
+		return []*x509.Certificate{inter}
+	}); err == nil || calls != 0 {
+		t.Fatalf("expired leaf triggered AIA with custom roots: err=%v calls=%d", err, calls)
+	}
+
+	// Duplicate intermediates returned by earlier URLs do not exhaust the AIA fetch budget.
+	k4, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	validLeafTpl := *leafTpl
+	validLeafTpl.NotBefore = time.Now().Add(-time.Hour)
+	validLeafTpl.NotAfter = time.Now().Add(time.Hour)
+	validLeafTpl.IssuingCertificateURL = []string{"http://issuer.test/dup1", "http://issuer.test/dup2", "http://issuer.test/real"}
+	validLeafDER, _ := x509.CreateCertificate(rand.Reader, &validLeafTpl, inter, &k4.PublicKey, k2)
+	validLeaf, _ := x509.ParseCertificate(validLeafDER)
+
+	kOther, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	otherTpl := &x509.Certificate{SerialNumber: big.NewInt(9), Subject: pkix.Name{CommonName: "other"}, IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	otherDER, _ := x509.CreateCertificate(rand.Reader, otherTpl, root, &kOther.PublicKey, k1)
+	otherCA, _ := x509.ParseCertificate(otherDER)
+
+	if err := verifyChain(tls.ConnectionState{ServerName: jwHost, PeerCertificates: []*x509.Certificate{validLeaf}}, roots, "", func(_ context.Context, raw string) []*x509.Certificate {
+		switch raw {
+		case "http://issuer.test/dup1", "http://issuer.test/dup2":
+			// Return 6 copies of the same unrelated CA; deduplication should count it only once.
+			return []*x509.Certificate{otherCA, otherCA, otherCA, otherCA, otherCA, otherCA}
+		case "http://issuer.test/real":
+			return []*x509.Certificate{inter}
+		default:
+			return nil
+		}
+	}); err != nil {
+		t.Fatalf("duplicate AIA intermediates exhausted budget: %v", err)
+	}
+}

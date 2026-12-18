@@ -18,6 +18,7 @@ import (
 const (
 	maxBarkBodyBytes   = 3200
 	maxCourseNameBytes = 240
+	minContItemBytes   = 40
 )
 
 type grade struct {
@@ -257,6 +258,9 @@ func fitGradeItem(item string, maxBytes int) string {
 }
 
 func splitGradeMessages(added, changed []string, avg string, maxBytes int) []notification {
+	if len(added) == 0 && len(changed) == 0 && avg == "" {
+		return nil
+	}
 	var sections []string
 	if len(added) > 0 {
 		sections = append(sections, fmt.Sprintf("🎓 新成绩 %d 门\n\n%s", len(added), strings.Join(added, "\n\n")))
@@ -304,8 +308,8 @@ func splitGradeMessages(added, changed []string, avg string, maxBytes int) []not
 		}
 		appendPiece(header + "\n\n" + first)
 		cont := header + "（续）\n\n"
-		for _, item := range items[1:] {
-			item = fitGradeItem(item, maxBytes)
+		for _, rawItem := range items[1:] {
+			item := fitGradeItem(rawItem, maxBytes)
 			if cur.Len() > 0 && cur.Len()+2+len(item) <= maxBytes {
 				cur.WriteString("\n\n")
 				cur.WriteString(item)
@@ -315,8 +319,11 @@ func splitGradeMessages(added, changed []string, avg string, maxBytes int) []not
 			if len(cont)+len(item) <= maxBytes {
 				cur.WriteString(cont)
 				cur.WriteString(item)
+			} else if avail := maxBytes - len(cont); avail >= minContItemBytes {
+				cur.WriteString(cont)
+				cur.WriteString(fitGradeItem(rawItem, avail))
 			} else {
-				cur.WriteString(fitGradeItem(item, maxBytes))
+				cur.WriteString(item)
 			}
 		}
 	}
@@ -364,22 +371,60 @@ func batchFingerprint(c config, msgs []notification) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func (s *session) loadGradeCache(cachePath string) (map[string]string, error) {
+	var old map[string]string
+	if err := readJSON(cachePath, &old); err != nil {
+		if isPathError(err) {
+			return nil, err
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			s.app.logf("成绩缓存损坏，将重新建立基线")
+		}
+		return nil, nil
+	}
+	return old, nil
+}
+
+func (s *session) sendGradeBatches(ctx context.Context, c config, progressPath string, msgs []notification, send func(context.Context, notification) error) ([]string, error) {
+	start := 0
+	var fp string
+	if len(msgs) > 1 {
+		fp = batchFingerprint(c, msgs)
+		var prog pushProgress
+		if readJSON(progressPath, &prog) == nil && prog.Hash == fp && prog.Sent > 0 && prog.Sent <= len(msgs) {
+			start = prog.Sent
+		}
+	}
+	bodies := make([]string, 0, len(msgs))
+	for i := 0; i < start; i++ {
+		bodies = append(bodies, msgs[i].Body)
+	}
+	for i := start; i < len(msgs); i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := send(ctx, msgs[i]); err != nil {
+			return nil, fmt.Errorf("Bark 通知失败，缓存未更新，下次会重试: %w", err)
+		}
+		bodies = append(bodies, msgs[i].Body)
+		if len(msgs) > 1 {
+			if err := saveJSON(progressPath, pushProgress{Hash: fp, Sent: i + 1}); err != nil {
+				s.app.logf("保存推送进度失败，重试时可能重复通知: %v", err)
+			}
+		}
+	}
+	return bodies, nil
+}
+
 func (s *session) compare(ctx context.Context, c config, gs []grade, always bool, send func(context.Context, notification) error) (string, error) {
 	if len(gs) == 0 {
 		return "", errors.New("成绩接口返回空列表")
 	}
 	cachePath := s.app.path(cacheFile)
 	progressPath := s.app.path(progressFile)
-	var old map[string]string
-	if err := readJSON(cachePath, &old); err != nil {
-		var pathErr *os.PathError
-		if errors.As(err, &pathErr) && !os.IsNotExist(err) {
-			return "", err
-		}
-		if !os.IsNotExist(err) {
-			s.app.logf("成绩缓存损坏，将重新建立基线")
-		}
-		old = nil
+	old, err := s.loadGradeCache(cachePath)
+	if err != nil {
+		return "", err
 	}
 	next := map[string]string{}
 	maps.Copy(next, old)
@@ -458,32 +503,9 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 	slices.Sort(added)
 	slices.Sort(changed)
 	msgs := splitGradeMessages(added, changed, avg, maxBarkBodyBytes)
-	start := 0
-	var fp string
-	if len(msgs) > 1 {
-		fp = batchFingerprint(c, msgs)
-		var prog pushProgress
-		if readJSON(progressPath, &prog) == nil && prog.Hash == fp && prog.Sent > 0 && prog.Sent <= len(msgs) {
-			start = prog.Sent
-		}
-	}
-	bodies := make([]string, 0, len(msgs))
-	for i := 0; i < start; i++ {
-		bodies = append(bodies, msgs[i].Body)
-	}
-	for i := start; i < len(msgs); i++ {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		if err := send(ctx, msgs[i]); err != nil {
-			return "", fmt.Errorf("Bark 通知失败，缓存未更新，下次会重试: %w", err)
-		}
-		bodies = append(bodies, msgs[i].Body)
-		if len(msgs) > 1 {
-			if err := saveJSON(progressPath, pushProgress{Hash: fp, Sent: i + 1}); err != nil {
-				s.app.logf("保存推送进度失败，重试时可能重复通知: %v", err)
-			}
-		}
+	bodies, err := s.sendGradeBatches(ctx, c, progressPath, msgs, send)
+	if err != nil {
+		return "", err
 	}
 	s.app.logf("已发送 %d 条成绩变化（%d 条推送）", len(added)+len(changed), len(msgs))
 	if err := saveJSON(cachePath, next); err != nil {

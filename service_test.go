@@ -314,3 +314,57 @@ func TestServiceBackgroundMigrationAndUnavailableGUI(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceRefactorRegressions(t *testing.T) {
+	t.Parallel()
+
+	// plist cleans trailing slash on dir for StandardErrorPath.
+	for _, dir := range []string{"/tmp/dir/", "/"} {
+		data := string(plist("/usr/local/bin/find-score", dir, 20))
+		if strings.Contains(data, "//launchd.stderr.log") {
+			t.Fatalf("plist produced double slash for dir %q:\n%s", dir, data)
+		}
+	}
+
+	// bootstrap stops immediately when context is canceled during a failed attempt.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	attempts := 0
+	ctl := launchControl{
+		run: func(_ context.Context, args ...string) error {
+			if args[0] == "bootstrap" {
+				attempts++
+				cancel()
+				return context.Canceled
+			}
+			return nil
+		},
+	}
+	if err := ctl.bootstrap(ctx, "user/501", "user/501/"+label, "/tmp/job.plist"); !errors.Is(err, context.Canceled) || attempts != 1 {
+		t.Fatalf("bootstrap retried after cancellation: err=%v attempts=%d", err, attempts)
+	}
+
+	// start prints config warnings to stderr, while render emits clean XML without warnings.
+	a, stdout, stderr := newTestApp(t)
+	if err := atomicWrite(a.path(configFile), []byte(`{"jwxt":{"username":"u","password":"p"},"bark":{"key":"k"},"typo_key":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	noop := launchControl{
+		print: func(context.Context, string) ([]byte, bool, error) { return nil, false, nil },
+		run:   func(context.Context, ...string) error { return nil },
+	}
+	if err := a.manageService(t.Context(), "render", a.path("job.plist"), "user/501", noop); err != nil {
+		t.Fatal(err)
+	}
+	if stderr.Len() != 0 || !strings.HasPrefix(stdout.String(), "<?xml") {
+		t.Fatalf("render output polluted: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := a.manageService(t.Context(), "start", a.path("job.plist"), "user/501", noop); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stderr.String(), "typo_key") {
+		t.Fatalf("start did not surface config warnings to stderr: %q", stderr.String())
+	}
+}
