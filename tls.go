@@ -155,8 +155,7 @@ func missingAuthority(err error, leaf *x509.Certificate) bool {
 	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
 		return false
 	}
-	var unknown x509.UnknownAuthorityError
-	if errors.As(err, &unknown) {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
 		return true
 	}
 	var invalid x509.CertificateInvalidError

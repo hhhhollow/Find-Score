@@ -19,12 +19,14 @@ import (
 var version = "3.0.0"
 
 const help = `Find-Score · BISTU 成绩监控
-  find-score [check [--manual] [--notify-always]]   查询成绩，默认执行 check
+  find-score [check [--manual] [--notify-always]] 查询成绩，默认执行 check
+  find-score check --list                         手动查询并按学期列出全部成绩
   find-score start|restart|stop|status|render      管理 macOS 定时任务
   find-score config                               检查配置与健康状态
   find-score logs [-n N | --lines N]              查看最近 N 行，0 表示全部
   find-score cookie [-i | --import | --clear]     查看、导入或清理 Cookie
-  find-score test-notify                          测试 Bark 通知
+  find-score preview                              用示例数据在本地预览通知
+  find-score test-notify                          发送 Bark 测试通知
   find-score --version                            查看版本`
 
 func mask(s string) string {
@@ -109,7 +111,8 @@ func (a *app) run(ctx context.Context, args []string) error {
 	}
 	fs := flag.NewFlagSet("find-score", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var manual, always, importing, clear bool
+	var check checkOptions
+	var importing, clear bool
 	var n int
 	switch action {
 	case "-h", "--help", "help", "--version":
@@ -123,8 +126,9 @@ func (a *app) run(ctx context.Context, args []string) error {
 		}
 		return nil
 	case "check":
-		fs.BoolVar(&manual, "manual", false, "输出摘要并等待查询锁")
-		fs.BoolVar(&always, "notify-always", false, "无变化时也发送回执")
+		fs.BoolVar(&check.manual, "manual", false, "输出摘要并等待查询锁")
+		fs.BoolVar(&check.list, "list", false, "手动查询，在本机按学期列出课程、成绩与学期加权平均分")
+		fs.BoolVar(&check.always, "notify-always", false, "无变化时也发送回执")
 	case "cookie":
 		fs.BoolVar(&importing, "i", false, "从标准输入导入")
 		fs.BoolVar(&importing, "import", false, "从标准输入导入")
@@ -132,7 +136,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 	case "logs":
 		fs.IntVar(&n, "lines", 30, "日志行数")
 		fs.IntVar(&n, "n", 30, "日志行数")
-	case "config", "test-notify", "start", "restart", "stop", "status", "render":
+	case "config", "preview", "test-notify", "start", "restart", "stop", "status", "render":
 	default:
 		return usage
 	}
@@ -145,6 +149,9 @@ func (a *app) run(ctx context.Context, args []string) error {
 		return usage
 	}
 
+	if action == "preview" {
+		return previewNotifications(a.stdout)
+	}
 	if a.dir == "" {
 		var err error
 		a.exe, err = resolveExecutable()
@@ -183,7 +190,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 		fmt.Fprintln(a.stdout, "Bark 测试通知发送成功")
 		return nil
 	default:
-		return a.check(ctx, c, manual, always)
+		return a.check(ctx, c, check)
 	}
 }
 

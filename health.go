@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -13,6 +12,7 @@ import (
 const (
 	alertTitle     = "⚠️ Find-Score 监控异常"
 	riskTitle      = "⚠️ Find-Score 风控告警"
+	recoveryTitle  = "🟢 Find-Score 恢复正常"
 	alertKindError = "error"
 	alertKindRisk  = "risk"
 	maxFutureSkew  = 5 * time.Minute
@@ -125,160 +125,97 @@ func (a *app) printHealthFor(interval int, username string) (bool, error) {
 		fmt.Fprintln(a.stdout, "上次成功:", st.LastSuccess)
 	}
 	if st.LastError != nil {
-		fmt.Fprintln(a.stdout, "最近异常:", *st.LastError)
+		fmt.Fprintf(a.stdout, "连续失败 %d 次 · %s\n最近异常: %s\n", st.Failures, st.ErrorAt, *st.LastError)
+	}
+	if st.PendingRecovery != "" {
+		fmt.Fprintln(a.stdout, "恢复通知待补发，将在下次查询成功时重试")
 	}
 	return ok, nil
 }
 
-func recoveryBody(lastErr *string, failures int) string {
-	body := "教务系统查询已恢复正常。"
-	if lastErr != nil {
-		first, _, _ := strings.Cut(*lastErr, "\n")
-		r := []rune(first)
-		body += "\n已恢复异常：" + string(r[:min(len(r), 80)])
+func (st status) alert(kind string) notification {
+	title, action := alertTitle, "可执行 find-score check --manual 重试。"
+	if kind == alertKindRisk {
+		title, action = riskTitle, "请在浏览器完成登录，再执行 find-score cookie -i 导入 Cookie。"
 	}
-	if failures > 1 {
-		body += fmt.Sprintf("\n持续异常次数：%d 次", failures)
+	body := fmt.Sprintf("%s\n连续失败 %d 次", *st.LastError, st.Failures)
+	if st.LastSuccess != "" {
+		body += " · 上次成功 " + st.LastSuccess
+	}
+	return notification{Title: title, Body: body + "\n\n" + action, Urgent: true}
+}
+
+func (st status) recoveryBody(stamp string) string {
+	body := "恢复时间 " + stamp
+	if st.Failures > 0 {
+		body += fmt.Sprintf("\n此前连续失败 %d 次", st.Failures)
+	}
+	if st.LastError != nil {
+		first, _, _ := strings.Cut(*st.LastError, "\n")
+		body += " · " + inline(first, 180)
 	}
 	return body
 }
 
-func (st *status) update(ctx context.Context, c config, failure error, now time.Time, send func(context.Context, notification) error, logf func(string, ...any)) {
+func (st *status) update(ctx context.Context, c config, failure error, now time.Time, send notifyFunc, logf func(string, ...any)) {
 	stamp := now.Format(time.DateTime)
+	seconds := float64(now.Unix())
+	var msg notification
+	kind := alertKindError
 	if failure == nil {
 		body := st.PendingRecovery
 		if st.State == "UNHEALTHY" && st.Notified > 0 {
-			body = recoveryBody(st.LastError, st.Failures)
+			body = st.recoveryBody(stamp)
 		}
-		*st = status{State: "HEALTHY", LastSuccess: stamp, ErrorAt: st.ErrorAt, Account: st.Account}
-		if strings.TrimSpace(body) != "" {
-			if err := send(ctx, notification{Title: "🟢 Find-Score 恢复正常", Body: body}); err != nil {
-				st.PendingRecovery = body
-				if ctx.Err() == nil && logf != nil {
-					logf("恢复通知发送失败: %v", err)
-				}
-			} else if logf != nil {
-				logf("已发送恢复通知")
-			}
-		}
-		return
-	}
-	if st.State != "UNHEALTHY" {
-		st.Failures = 0
-		st.Notified = 0
-		st.AlertKind = ""
-	}
-	msg := failure.Error()
-	st.State = "UNHEALTHY"
-	st.ErrorAt = stamp
-	st.LastError = &msg
-	st.Failures++
-	risk := errors.Is(failure, verification)
-	escalated := risk && st.AlertKind != alertKindRisk
-	seconds := float64(now.Unix())
-	if st.Notified > 0 {
-		elapsed := seconds - st.Notified
-		// Ignore far-future notified timestamps so clock skew cannot mute alerts indefinitely.
-		if !escalated && elapsed >= -maxFutureSkew.Seconds() && elapsed < c.Cooldown*3600 {
+		*st = status{State: "HEALTHY", LastSuccess: stamp, ErrorAt: st.ErrorAt, Account: st.Account, PendingRecovery: body}
+		if body == "" {
 			return
 		}
-	} else if !risk && st.Failures < c.Threshold {
+		msg = notification{Title: recoveryTitle, Body: body}
+	} else {
+		if st.State != "UNHEALTHY" {
+			st.Failures, st.Notified, st.AlertKind = 0, 0, ""
+		}
+		reason, _, _ := strings.Cut(failure.Error(), "\n")
+		if errors.Is(failure, verification) {
+			kind, reason = alertKindRisk, "教务系统需要人工验证"
+		} else if isPathError(failure) {
+			reason = "本地数据文件读写失败，请检查运行目录和文件权限"
+		} else if _, ok := errors.AsType[*os.LinkError](failure); ok {
+			reason = "本地数据文件更新失败，请检查运行目录和磁盘空间"
+		}
+		reason = inline(reason, 240)
+		st.State, st.ErrorAt, st.LastError = "UNHEALTHY", stamp, &reason
+		st.Failures++
+		if !st.shouldAlert(c, kind, seconds) {
+			return
+		}
+		msg = st.alert(kind)
+	}
+
+	if err := send(ctx, msg); err != nil {
+		if logf != nil && ctx.Err() == nil {
+			logf("%s发送失败: %v", msg.Title, err)
+		}
 		return
 	}
-	title, body := alertTitle, "成绩监控运行失败："+msg+"\n若持续失败请检查网络或执行 find-score check 排查。"
-	kind := alertKindError
-	if risk {
-		title, body = riskTitle, verification.Error()
-		kind = alertKindRisk
+	st.PendingRecovery = ""
+	if failure != nil {
+		st.Notified, st.AlertKind = seconds, kind
 	}
-	if err := send(ctx, notification{Title: title, Body: body, Urgent: true}); err == nil {
-		st.Notified = seconds
-		st.AlertKind = kind
-		st.PendingRecovery = ""
-		if logf != nil {
-			logf("已发送异常告警")
-		}
-	} else if ctx.Err() == nil && logf != nil {
-		logf("异常告警发送失败: %v", err)
+	if logf != nil {
+		logf("已发送%s", msg.Title)
 	}
 }
 
-func (a *app) check(ctx context.Context, c config, manual, always bool) error {
-	wait := time.Duration(0)
-	if manual {
-		wait = 15 * time.Second
+func (st status) shouldAlert(c config, kind string, seconds float64) bool {
+	if kind == alertKindRisk && (st.Notified <= 0 || st.AlertKind != alertKindRisk) {
+		return true
 	}
-	f, err := a.lock(ctx, wait)
-	if isWouldBlock(err) {
-		if manual {
-			fmt.Fprintln(a.stdout, "⏳ 后台正在查询中，请稍后再试")
-		}
-		return nil
+	if st.Notified <= 0 {
+		return st.Failures >= c.Threshold
 	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	closeLog, err := a.openLog()
-	if err != nil {
-		return err
-	}
-	defer closeLog()
-	if err := a.switchAccount(ctx, c.JWXT.Username, true); err != nil {
-		a.logError(err)
-		return err
-	}
-	st, err := a.loadStatusForCheck()
-	if err != nil {
-		a.logError(err)
-		return err
-	}
-	s := a.newSession(nil)
-	defer s.CloseIdleConnections()
-	send := func(sendCtx context.Context, msg notification) error {
-		return a.send(sendCtx, c, msg)
-	}
-	gs, err := s.fetch(ctx, c)
-	var summary string
-	if err == nil && ctx.Err() == nil {
-		summary, err = s.compare(ctx, c, gs, always, send)
-	}
-	if ctx.Err() != nil {
-		a.logf("收到中断信号，已取消本次查询")
-		return ctx.Err()
-	}
-	if err != nil {
-		a.logError(err)
-	}
-	st.update(ctx, c, err, time.Now(), send, a.logf)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if acc := accountID(c.JWXT.Username); acc != "" {
-		st.Account = acc
-	}
-	if saveErr := saveJSON(a.path(statusFile), st); saveErr != nil {
-		a.logError(saveErr)
-		return errors.Join(err, saveErr)
-	}
-	if err != nil {
-		return err
-	}
-	if c.Heartbeat != "" {
-		host := ""
-		if u, parseErr := url.Parse(c.Heartbeat); parseErr == nil {
-			host = u.Hostname()
-		}
-		if hbErr := a.deliver(ctx, c.Heartbeat, nil); hbErr == nil {
-			a.logf("已发送外部心跳 (%s)", host)
-		} else if ctx.Err() != nil {
-			return ctx.Err()
-		} else {
-			a.logf("外部心跳发送失败 (%s): %v", host, hbErr)
-		}
-	}
-	if manual {
-		fmt.Fprintln(a.stdout, summary)
-	}
-	return nil
+	// A large backward clock change must not mute future alerts indefinitely.
+	elapsed := seconds - st.Notified
+	return elapsed < -maxFutureSkew.Seconds() || elapsed >= c.Cooldown*3600
 }

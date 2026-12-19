@@ -176,7 +176,7 @@ func TestRetryDoesNotDuplicateCookiesAndSafeErrors(t *testing.T) {
 		}
 		return response(r, 200, "ok"), nil
 	})
-	resp, data, err := s.request(context.Background(), listURL, []byte("a=1"), false)
+	resp, data, err := s.request(context.Background(), listURL, []byte("a=1"))
 	if err != nil || resp.StatusCode != 200 || string(data) != "ok" || attempts != 2 {
 		t.Fatalf("retry failed: err=%v attempts=%d", err, attempts)
 	}
@@ -187,7 +187,7 @@ func TestRetryDoesNotDuplicateCookiesAndSafeErrors(t *testing.T) {
 		tlsAttempts++
 		return nil, &url.Error{Op: "Get", URL: r.URL.String(), Err: x509.UnknownAuthorityError{}}
 	})
-	_, _, err = s.request(context.Background(), jw+"/cas?ticket=SECRET", nil, false)
+	_, _, err = s.request(context.Background(), jw+"/cas?ticket=SECRET", nil)
 	if err == nil || tlsAttempts != 1 || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), "TLS 证书校验失败") {
 		t.Fatalf("bad TLS error handling: err=%v attempts=%d", err, tlsAttempts)
 	}
@@ -201,7 +201,7 @@ func TestRetryDoesNotDuplicateCookiesAndSafeErrors(t *testing.T) {
 	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		return response(r, http.StatusNotModified, ""), nil
 	})
-	resp, _, err = s.request(context.Background(), jw+"/test", nil, true)
+	resp, _, err = s.follow(context.Background(), jw+"/test")
 	if err != nil || resp.StatusCode != http.StatusNotModified {
 		t.Fatalf("304 mishandled: resp=%v err=%v", resp, err)
 	}
@@ -445,6 +445,29 @@ func TestPages(t *testing.T) {
 	}
 }
 
+func TestRepeatedPageWithDifferentOrder(t *testing.T) {
+	t.Parallel()
+	a, _, _ := newTestApp(t)
+	s := a.newSession(nil)
+	rows := make([]string, gradePageSize)
+	for i := range rows {
+		rows[i] = fmt.Sprintf(`{"WID":"%d","KCH":"A","XSZCJ":80}`, i)
+	}
+	requests := 0
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		requests++
+		if requests > 2 {
+			return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[]}}}`), nil
+		}
+		slices.Reverse(rows)
+		return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[`+strings.Join(rows, ",")+`]}}}`), nil
+	})
+	gs, err := s.pages(t.Context(), "")
+	if err == nil || len(gs) != 0 || requests != 2 {
+		t.Fatalf("repeated page not detected immediately: rows=%d requests=%d err=%v", len(gs), requests, err)
+	}
+}
+
 func TestFetchSession(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"reuse", "refresh", "expired", "expired-again", "offline"} {
@@ -520,6 +543,38 @@ func TestFetchSession(t *testing.T) {
 				if !errors.Is(err, expired) || logins != 1 || queries != 2 {
 					t.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func TestRenewalOutageDoesNotTriggerPasswordLogin(t *testing.T) {
+	t.Parallel()
+	for _, failedAt := range []string{"/login", "/cas", "register"} {
+		t.Run(failedAt, func(t *testing.T) {
+			a, _, _ := newTestApp(t)
+			if err := saveJSON(a.path(cookieFile), map[string]string{"TGC": "valid"}); err != nil {
+				t.Fatal(err)
+			}
+			s := a.newSession(nil)
+			loginHits := 0
+			s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/login" {
+					loginHits++
+					if failedAt != "/login" {
+						res := response(r, 302, "")
+						res.Header.Set("Location", jw+"/cas?ticket=SECRET")
+						return res, nil
+					}
+				}
+				if r.URL.Path == "/cas" && failedAt == "register" {
+					return response(r, 200, ""), nil
+				}
+				return response(r, 500, ""), nil
+			})
+			_, err := s.fetch(t.Context(), config{JWXT: jwxtConfig{Username: "student", Password: "dummy"}})
+			if loginHits != 1 || err == nil || !strings.Contains(err.Error(), "HTTP 500") || strings.Contains(err.Error(), "SECRET") {
+				t.Fatalf("unexpected fallback during outage: loginHits=%d err=%v", loginHits, err)
 			}
 		})
 	}
@@ -604,7 +659,7 @@ func TestSessionHardeningRegressions(t *testing.T) {
 	}
 	s2 := a2.newSession(nil)
 	s2.Transport = cancelHTTP
-	if _, _, err := s2.request(ctx, jw+"/cas?ticket=SECRET_TICKET", nil, false); !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "SECRET_TICKET") {
+	if _, _, err := s2.request(ctx, jw+"/cas?ticket=SECRET_TICKET", nil); !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "SECRET_TICKET") {
 		t.Fatalf("school cancel leaked ticket: %v", err)
 	}
 
