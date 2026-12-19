@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -28,11 +29,13 @@ const (
 	maxCookieUnix       = 253402300799 // Last second representable in RFC3339.
 )
 
-func defaultCookieDomain(name string) string {
-	if strings.TrimSpace(name) == "TGC" {
-		return ssoDomain
+func newCookie(name, value string) cookie {
+	name = strings.TrimSpace(name)
+	domain := jwHost
+	if name == "TGC" {
+		domain = ssoDomain
 	}
-	return jwHost
+	return cookie{Name: name, Value: value, Domain: domain, Path: "/", Secure: true}
 }
 
 var campus = regexp.MustCompile(`^([a-z0-9-]+\.)*bistu\.edu\.cn$`)
@@ -56,10 +59,7 @@ func (c cookie) expiry() (time.Time, bool) {
 		return time.Time{}, false
 	}
 	t, err := time.Parse(time.RFC3339Nano, c.Expires)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return t, true
+	return t, err == nil
 }
 
 func (c cookie) expired(now time.Time) bool {
@@ -79,10 +79,9 @@ func cookieExpiration(obj map[string]json.RawMessage) (string, error) {
 	if len(raw) == 0 || isJSONNull(raw) {
 		return "", nil
 	}
-	trimmed := bytes.TrimSpace(raw)
-	s := string(trimmed)
-	if len(trimmed) > 0 && trimmed[0] == '"' {
-		if json.Unmarshal(trimmed, &s) != nil {
+	s := string(raw)
+	if raw[0] == '"' {
+		if json.Unmarshal(raw, &s) != nil {
 			return "", errCookie
 		}
 		if s == "" {
@@ -114,52 +113,32 @@ func parseCookieArray(raw string, importing bool) ([]cookie, error) {
 	}
 	entries := make([]cookie, 0, len(objects))
 	for _, obj := range objects {
-		fields := map[string]string{"path": "/"}
-		hasDomain := false
-		for _, k := range []string{"name", "value", "domain", "path"} {
-			v, ok := obj[k]
-			if !ok && (k == "domain" || k == "path") {
-				continue
-			}
-			var s string
-			if isJSONNull(v) || json.Unmarshal(v, &s) != nil {
-				return nil, errCookie
-			}
-			fields[k] = s
-			if k == "domain" {
-				hasDomain = true
-			}
+		var name, value string
+		if !cookieString(obj["name"], &name) || !cookieString(obj["value"], &value) {
+			return nil, errCookie
 		}
-		if !hasDomain {
-			fields["domain"] = defaultCookieDomain(fields["name"])
+		c := newCookie(name, value)
+		if v := obj["domain"]; v != nil && !cookieString(v, &c.Domain) {
+			return nil, errCookie
 		}
-		exp, err := cookieExpiration(obj)
-		if err != nil {
+		if v := obj["path"]; v != nil && !cookieString(v, &c.Path) {
+			return nil, errCookie
+		}
+		var err error
+		c.Expires, err = cookieExpiration(obj)
+		if v := obj["quoted"]; err != nil || v != nil && json.Unmarshal(v, &c.Quoted) != nil {
 			if importing {
-				return nil, err
+				return nil, errCookie
 			}
 			continue
 		}
-		var quoted bool
-		if v, ok := obj["quoted"]; ok && !isJSONNull(v) {
-			if json.Unmarshal(v, &quoted) != nil {
-				if importing {
-					return nil, errCookie
-				}
-				continue
-			}
-		}
-		entries = append(entries, cookie{
-			Name:    fields["name"],
-			Value:   fields["value"],
-			Quoted:  quoted,
-			Domain:  fields["domain"],
-			Path:    fields["path"],
-			Secure:  true,
-			Expires: exp,
-		})
+		entries = append(entries, c)
 	}
 	return entries, nil
+}
+
+func cookieString(raw json.RawMessage, dst *string) bool {
+	return !isJSONNull(raw) && json.Unmarshal(raw, dst) == nil
 }
 
 func parseCookieObject(raw string) ([]cookie, error) {
@@ -167,24 +146,13 @@ func parseCookieObject(raw string) ([]cookie, error) {
 	if json.Unmarshal([]byte(raw), &m) != nil {
 		return nil, errCookie
 	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	entries := make([]cookie, 0, len(keys))
-	for _, k := range keys {
-		var s string
-		if isJSONNull(m[k]) || json.Unmarshal(m[k], &s) != nil {
+	entries := make([]cookie, 0, len(m))
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		var value string
+		if !cookieString(m[k], &value) {
 			return nil, errCookie
 		}
-		entries = append(entries, cookie{
-			Name:   k,
-			Value:  s,
-			Domain: defaultCookieDomain(k),
-			Path:   "/",
-			Secure: true,
-		})
+		entries = append(entries, newCookie(k, value))
 	}
 	return entries, nil
 }
@@ -194,15 +162,9 @@ func parseCookieHeader(raw string) []cookie {
 		raw = strings.TrimSpace(raw[len("cookie:"):])
 	}
 	var entries []cookie
-	for _, part := range strings.Split(raw, ";") {
+	for part := range strings.SplitSeq(raw, ";") {
 		if k, v, ok := strings.Cut(part, "="); ok {
-			entries = append(entries, cookie{
-				Name:   k,
-				Value:  strings.TrimSpace(v),
-				Domain: defaultCookieDomain(k),
-				Path:   "/",
-				Secure: true,
-			})
+			entries = append(entries, newCookie(k, strings.TrimSpace(v)))
 		}
 	}
 	return entries
@@ -229,7 +191,6 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 	result := entries[:0]
 	for _, c := range entries {
 		c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
-		c.Name = strings.TrimSpace(c.Name)
 		if !c.Quoted && len(c.Value) >= 2 && c.Value[0] == '"' && c.Value[len(c.Value)-1] == '"' {
 			c.Value = c.Value[1 : len(c.Value)-1]
 			c.Quoted = true
@@ -237,7 +198,7 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 		if c.Path == "" {
 			c.Path = "/"
 		}
-		if !campus.MatchString(strings.TrimPrefix(c.Domain, ".")) || !strings.HasPrefix(c.Path, "/") || c.valid() != nil {
+		if !campus.MatchString(strings.TrimPrefix(c.Domain, ".")) || !strings.HasPrefix(c.Path, "/") || c.httpCookie().Valid() != nil {
 			if importing {
 				return nil, errCookie
 			}
@@ -254,20 +215,24 @@ func parseCookies(raw string, importing bool) ([]cookie, error) {
 	return result, nil
 }
 
-func (c cookie) valid() error {
-	return (&http.Cookie{Name: c.Name, Value: c.Value, Quoted: c.Quoted, Domain: c.Domain, Path: c.Path, Secure: true}).Valid()
+func (a *app) savedCookies() ([]cookie, error) {
+	raw, err := os.ReadFile(a.path(cookieFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, err
+	}
+	cs, err := parseCookies(string(raw), false)
+	if err != nil {
+		a.logf("本地 Cookie 文件无效，将重新登录")
+		return nil, nil
+	}
+	return cs, nil
 }
 
-func (c cookie) forJar() *http.Cookie {
-	domain := ""
-	if strings.HasPrefix(c.Domain, ".") {
-		domain = c.Domain
-	}
-	hc := &http.Cookie{Name: c.Name, Value: c.Value, Quoted: c.Quoted, Domain: domain, Path: c.Path, Secure: true}
-	if t, ok := c.expiry(); ok {
-		hc.Expires = t
-	}
-	return hc
+func (c cookie) httpCookie() *http.Cookie {
+	return &http.Cookie{Name: c.Name, Value: c.Value, Quoted: c.Quoted, Domain: c.Domain, Path: c.Path, Secure: true}
 }
 
 type jar struct {
@@ -282,11 +247,17 @@ func newJar(cs []cookie) *jar {
 	a := &jar{inner: j}
 	now := time.Now()
 	for _, c := range cs {
-		if c.expired(now) {
+		expiry, ok := c.expiry()
+		if ok && !expiry.After(now) {
 			continue
 		}
+		hc := c.httpCookie()
+		hc.Expires = expiry
+		if !strings.HasPrefix(c.Domain, ".") {
+			hc.Domain = "" // Host-only cookie.
+		}
 		u := &url.URL{Scheme: "https", Host: strings.TrimPrefix(c.Domain, "."), Path: c.Path}
-		a.SetCookies(u, []*http.Cookie{c.forJar()})
+		a.SetCookies(u, []*http.Cookie{hc})
 	}
 	a.markClean()
 	return a
@@ -312,35 +283,28 @@ func (j *jar) SetCookies(u *url.URL, cs []*http.Cookie) {
 	host := strings.ToLower(u.Hostname())
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	now := time.Now()
 	for _, c := range cs {
 		cc := *c
-		hostOnly := cc.Domain == ""
-		var d, storedDomain string
-		if hostOnly {
-			d = host
-			storedDomain = host
-			cc.Domain = ""
-		} else {
+		d, storedDomain := host, host
+		if cc.Domain != "" {
 			d = strings.TrimPrefix(strings.ToLower(cc.Domain), ".")
+			if !campus.MatchString(d) || (host != d && !strings.HasSuffix(host, "."+d)) {
+				continue
+			}
 			storedDomain = "." + d
 			cc.Domain = storedDomain
 		}
-		if !campus.MatchString(d) || (host != d && !strings.HasSuffix(host, "."+d)) {
-			continue
-		}
-		path := cc.Path
-		if !strings.HasPrefix(path, "/") {
-			path = "/"
+		if !strings.HasPrefix(cc.Path, "/") {
+			cc.Path = "/"
 			if i := strings.LastIndex(u.Path, "/"); i > 0 {
-				path = u.Path[:i]
+				cc.Path = u.Path[:i]
 			}
-			cc.Path = path
 		}
 		cc.Secure = true
 		if cc.Valid() != nil {
 			continue
 		}
-		now := time.Now()
 		if cc.MaxAge > 0 {
 			// Use the same absolute deadline in the HTTP jar and on disk.
 			seconds := min(int64(cc.MaxAge), maxCookieUnix-now.Unix())
@@ -349,27 +313,24 @@ func (j *jar) SetCookies(u *url.URL, cs []*http.Cookie) {
 		}
 		j.inner.SetCookies(u, []*http.Cookie{&cc})
 		idx := slices.IndexFunc(j.entries, func(v cookie) bool {
-			return v.Name == cc.Name && strings.TrimPrefix(v.Domain, ".") == d && v.Path == path
+			return v.Name == cc.Name && strings.TrimPrefix(v.Domain, ".") == d && v.Path == cc.Path
 		})
-		if cc.MaxAge < 0 || cc.MaxAge == 0 && !cc.Expires.IsZero() && !cc.Expires.After(now) {
+		if cc.MaxAge < 0 || !cc.Expires.IsZero() && !cc.Expires.After(now) {
 			if idx >= 0 {
 				j.entries = slices.Delete(j.entries, idx, idx+1)
 				j.dirty = true
 			}
 			continue
 		}
-		exp := ""
+		next := cookie{Name: cc.Name, Value: cc.Value, Quoted: cc.Quoted, Domain: storedDomain, Path: cc.Path, Secure: true}
 		if !cc.Expires.IsZero() {
-			exp = cc.Expires.UTC().Format(time.RFC3339Nano)
+			next.Expires = cc.Expires.UTC().Format(time.RFC3339Nano)
 		}
-		next := cookie{Name: cc.Name, Value: cc.Value, Quoted: cc.Quoted, Domain: storedDomain, Path: path, Secure: true, Expires: exp}
-		if idx >= 0 {
-			if j.entries[idx] != next {
-				j.entries[idx] = next
-				j.dirty = true
-			}
-		} else {
+		if idx < 0 {
 			j.entries = append(j.entries, next)
+			j.dirty = true
+		} else if j.entries[idx] != next {
+			j.entries[idx] = next
 			j.dirty = true
 		}
 	}
@@ -445,37 +406,24 @@ func readTTYInput(r io.Reader, limit int) ([]byte, error) {
 				}
 				if c == '\r' && i+1 < n && chunk[i+1] == '\n' {
 					i++
-					prevCR = false
-				} else {
-					prevCR = c == '\r'
+					c = '\n'
 				}
-				if i+1 < n {
-					buf = append(buf, '\n')
-					if len(buf) > limit {
-						return nil, errors.New("Cookie 输入过大")
+				prevCR = c == '\r'
+				if i+1 == n {
+					cleaned := stripBracketedPaste(buf)
+					trimmed := bytes.TrimSpace(cleaned)
+					jsonLike := bytes.HasPrefix(trimmed, []byte("[")) || bytes.HasPrefix(trimmed, []byte("{"))
+					if !jsonLike || json.Valid(trimmed) || bytes.HasSuffix(buf, []byte("\n")) {
+						return cleaned, nil
 					}
-					continue
 				}
-				cleaned := stripBracketedPaste(buf)
-				trimmed := bytes.TrimSpace(cleaned)
-				if len(trimmed) == 0 {
-					return cleaned, nil
-				}
-				jsonLike := trimmed[0] == '[' || trimmed[0] == '{'
-				if !jsonLike || json.Valid(trimmed) || bytes.HasSuffix(buf, []byte("\n")) {
-					return cleaned, nil
-				}
-				buf = append(buf, '\n')
-				if len(buf) > limit {
-					return nil, errors.New("Cookie 输入过大")
-				}
-				continue
+				c = '\n'
 			default:
 				prevCR = false
-				buf = append(buf, c)
-				if len(buf) > limit {
-					return nil, errors.New("Cookie 输入过大")
-				}
+			}
+			buf = append(buf, c)
+			if len(buf) > limit {
+				return nil, errors.New("Cookie 输入过大")
 			}
 		}
 		if err != nil {
@@ -487,44 +435,37 @@ func readTTYInput(r io.Reader, limit int) ([]byte, error) {
 	}
 }
 
-func readSecretTTY(ctx context.Context, fd int, r io.Reader, limit int) ([]byte, error) {
+func (a *app) readCookieInput(ctx context.Context) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	oldState, err := term.MakeRaw(fd)
-	if err != nil {
-		return nil, err
+	input := a.stdin
+	f, ok := input.(*os.File)
+	tty := a.stdinIsTTY && ok
+	if tty {
+		fmt.Fprintln(a.stdout, "粘贴 Cookie 后按回车（隐藏输入；支持长粘贴及多行 JSON，也可按 Ctrl+D 提交或使用 pbpaste | find-score cookie -i）")
+		defer fmt.Fprintln(a.stdout)
+		fd := int(f.Fd())
+		oldState, err := term.MakeRaw(fd)
+		if err != nil {
+			return nil, err
+		}
+		defer term.Restore(fd, oldState)
 	}
-	defer func() { _ = term.Restore(fd, oldState) }()
-	type result struct {
-		data []byte
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		data, err := readTTYInput(r, limit)
-		ch <- result{data, err}
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-ch:
-		return res.data, res.err
-	}
-}
 
-func readStreamWithContext(ctx context.Context, r io.Reader, limit int) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	type result struct {
 		data []byte
 		err  error
 	}
 	ch := make(chan result, 1)
 	go func() {
-		data, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
-		ch <- result{data, err}
+		var res result
+		if tty {
+			res.data, res.err = readTTYInput(input, maxCookieInputBytes)
+		} else {
+			res.data, res.err = io.ReadAll(io.LimitReader(input, maxCookieInputBytes+1))
+		}
+		ch <- res
 	}()
 	select {
 	case <-ctx.Done():
@@ -533,7 +474,7 @@ func readStreamWithContext(ctx context.Context, r io.Reader, limit int) ([]byte,
 		if res.err != nil {
 			return nil, res.err
 		}
-		if len(res.data) > limit {
+		if len(res.data) > maxCookieInputBytes {
 			return nil, errors.New("Cookie 输入过大")
 		}
 		return res.data, nil
@@ -569,7 +510,7 @@ func (a *app) showCookieSummary() error {
 	readPath := a.path(cookieFile)
 	if want := accountID(user); owner != "" && owner != want {
 		dir := filepath.Join(a.path(accountsDir), want)
-		if err := checkAccountDir(dir); err != nil {
+		if _, err := accountDirExists(dir); err != nil {
 			return err
 		}
 		readPath = filepath.Join(dir, cookieFile)
@@ -599,18 +540,6 @@ func (a *app) showCookieSummary() error {
 		info.ModTime().Format(time.DateTime), len(cs), strings.Join(names, ", "),
 		hasCookieValue(cs, "_WEU"), hasCookieValue(cs, "GS_SESSIONID"))
 	return nil
-}
-
-func (a *app) readCookieInput(ctx context.Context) ([]byte, error) {
-	if a.stdinIsTTY {
-		if f, ok := a.stdin.(*os.File); ok {
-			fmt.Fprintln(a.stdout, "粘贴 Cookie 后按回车（隐藏输入；支持长粘贴及多行 JSON，也可按 Ctrl+D 提交或使用 pbpaste | find-score cookie -i）")
-			raw, err := readSecretTTY(ctx, int(f.Fd()), a.stdin, maxCookieInputBytes)
-			fmt.Fprintln(a.stdout)
-			return raw, err
-		}
-	}
-	return readStreamWithContext(ctx, a.stdin, maxCookieInputBytes)
 }
 
 func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
@@ -656,17 +585,13 @@ func (a *app) manageCookie(ctx context.Context, importing, clear bool) error {
 	}
 	s := a.newSession(cs)
 	defer s.CloseIdleConnections()
-	p, err := s.query(ctx, listURL, url.Values{"pageSize": {"1"}, "pageNumber": {"1"}})
-	if err == nil {
-		_, err = parsePageRowsForUser(p, user)
-	}
-	if err != nil {
+	if _, err := s.probeUser(ctx, user); err != nil {
 		return fmt.Errorf("Cookie 校验失败，未覆盖本地文件: %w", err)
 	}
-	saved := s.jar().snapshot()
-	if !s.hasCookiesFor(listURL) {
+	if !s.hasGradeCookies() {
 		return errors.New("Cookie 校验失败，未保留有效教务会话，未覆盖本地文件")
 	}
+	saved := s.jar().snapshot()
 	if err := a.switchAccount(ctx, user, true); err != nil {
 		return err
 	}

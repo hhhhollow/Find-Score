@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,7 +44,7 @@ type config struct {
 }
 
 func isJSONNull(raw json.RawMessage) bool {
-	return string(bytes.TrimSpace(raw)) == "null"
+	return string(raw) == "null"
 }
 
 func validHTTPS(raw string, query bool) bool {
@@ -75,55 +74,45 @@ func unknownKeys(prefix string, raw map[string]json.RawMessage, allowed ...strin
 	var extra []string
 	for k := range raw {
 		if !slices.Contains(allowed, k) {
-			if prefix != "" {
-				extra = append(extra, prefix+"."+k)
-			} else {
-				extra = append(extra, k)
-			}
+			extra = append(extra, prefix+k)
 		}
 	}
 	slices.Sort(extra)
 	return extra
 }
 
-func (a *app) loadConfig() (config, error) {
-	return loadConfig(a.path(configFile))
+// Cookie commands only need the account identity, even during initial setup.
+func readAccountConfig(path string) (map[string]json.RawMessage, jwxtConfig, error) {
+	var raw map[string]json.RawMessage
+	var jwxt jwxtConfig
+	if err := readJSON(path, &raw); err != nil {
+		return nil, jwxt, err
+	}
+	if raw == nil {
+		return nil, jwxt, errors.New("配置文件必须是 JSON 对象")
+	}
+	if json.Unmarshal(raw["jwxt"], &jwxt) != nil {
+		return nil, jwxt, errors.New("jwxt 配置无效")
+	}
+	jwxt.Username = strings.TrimSpace(jwxt.Username)
+	if jwxt.Username == "" {
+		return nil, jwxt, errors.New("jwxt.username 不能为空")
+	}
+	return raw, jwxt, nil
 }
 
 func (a *app) configuredUsername() (string, error) {
-	var raw map[string]json.RawMessage
-	err := readJSON(a.path(configFile), &raw)
+	_, jwxt, err := readAccountConfig(a.path(configFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
-	if err != nil {
-		return "", err
-	}
-	if raw == nil {
-		return "", errors.New("配置文件必须是 JSON 对象")
-	}
-	jwxtBytes, ok := raw["jwxt"]
-	if !ok {
-		return "", errors.New("缺少 jwxt 配置")
-	}
-	if isJSONNull(jwxtBytes) {
-		return "", errors.New("jwxt 配置无效")
-	}
-	var jwxt jwxtConfig
-	if json.Unmarshal(jwxtBytes, &jwxt) != nil {
-		return "", errors.New("jwxt 配置无效")
-	}
-	u := strings.TrimSpace(jwxt.Username)
-	if u == "" {
-		return "", errors.New("jwxt.username 不能为空")
-	}
-	return u, nil
+	return jwxt.Username, err
 }
 
 func validateBark(barkRaw map[string]json.RawMessage, b *barkConfig) error {
 	for k, v := range barkRaw {
 		lk := strings.ToLower(k)
-		if isJSONNull(v) && (lk == "server" || lk == "group" || lk == "sound" || lk == "ttl") {
+		if isJSONNull(v) && slices.Contains([]string{"server", "group", "sound", "ttl"}, lk) {
 			return fmt.Errorf("bark.%s 不能为 null", lk)
 		}
 	}
@@ -181,10 +170,9 @@ func parseConfigLimits(raw map[string]json.RawMessage, c *config) error {
 
 func collectConfigWarnings(path string, raw, jwxtRaw, barkRaw map[string]json.RawMessage) []string {
 	var warnings []string
-	var extra []string
-	extra = append(extra, unknownKeys("", raw, "jwxt", "bark", "interval_minutes", "alert_failure_threshold", "alert_cooldown_hours", "heartbeat_url")...)
-	extra = append(extra, unknownKeys("jwxt", jwxtRaw, "username", "password")...)
-	extra = append(extra, unknownKeys("bark", barkRaw, "key", "server", "group", "sound", "ttl")...)
+	extra := unknownKeys("", raw, "jwxt", "bark", "interval_minutes", "alert_failure_threshold", "alert_cooldown_hours", "heartbeat_url")
+	extra = append(extra, unknownKeys("jwxt.", jwxtRaw, "username", "password")...)
+	extra = append(extra, unknownKeys("bark.", barkRaw, "key", "server", "group", "sound", "ttl")...)
 	if len(extra) > 0 {
 		warnings = append(warnings, "发现未知配置字段: "+strings.Join(extra, ", "))
 	}
@@ -195,30 +183,22 @@ func collectConfigWarnings(path string, raw, jwxtRaw, barkRaw map[string]json.Ra
 }
 
 func loadConfig(path string) (config, error) {
-	var c config
-	var raw map[string]json.RawMessage
-	if err := readJSON(path, &raw); err != nil {
-		return c, err
+	raw, jwxt, err := readAccountConfig(path)
+	if err != nil {
+		return config{}, err
 	}
-	if raw == nil {
-		return c, errors.New("配置文件必须是 JSON 对象")
+	c := config{
+		JWXT: jwxt,
+		Bark: barkConfig{Server: "https://api.day.app", Sound: "bell", Group: "Find-Score"},
+	}
+	if jwxt.Password == "" {
+		return c, errors.New("jwxt.password 不能为空")
 	}
 	var jwxtRaw, barkRaw map[string]json.RawMessage
-	if json.Unmarshal(raw["jwxt"], &jwxtRaw) != nil || jwxtRaw == nil || json.Unmarshal(raw["bark"], &barkRaw) != nil || barkRaw == nil {
-		return c, errors.New("jwxt 或 bark 配置无效，请检查字段类型")
+	if json.Unmarshal(raw["bark"], &c.Bark) != nil || json.Unmarshal(raw["bark"], &barkRaw) != nil {
+		return c, errors.New("bark 配置无效，请检查字段类型")
 	}
-	b := &c.Bark
-	b.Server = "https://api.day.app"
-	b.Sound = "bell"
-	b.Group = "Find-Score"
-	if json.Unmarshal(raw["jwxt"], &c.JWXT) != nil || json.Unmarshal(raw["bark"], b) != nil {
-		return c, errors.New("jwxt 或 bark 配置无效，请检查字段类型")
-	}
-	c.JWXT.Username = strings.TrimSpace(c.JWXT.Username)
-	if c.JWXT.Username == "" || c.JWXT.Password == "" {
-		return c, errors.New("jwxt.username 和 jwxt.password 不能为空")
-	}
-	if err := validateBark(barkRaw, b); err != nil {
+	if err := validateBark(barkRaw, &c.Bark); err != nil {
 		return c, err
 	}
 	if v, ok := raw["heartbeat_url"]; ok {
@@ -230,6 +210,7 @@ func loadConfig(path string) (config, error) {
 	if err := parseConfigLimits(raw, &c); err != nil {
 		return c, err
 	}
+	_ = json.Unmarshal(raw["jwxt"], &jwxtRaw)
 	c.Warnings = collectConfigWarnings(path, raw, jwxtRaw, barkRaw)
 	return c, nil
 }

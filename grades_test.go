@@ -96,6 +96,11 @@ func TestChanges(t *testing.T) {
 
 func TestSplitGradeMessages(t *testing.T) {
 	t.Parallel()
+	want := "🎓 新成绩 1 门\n\n课程甲\n\n🔄 成绩变更 1 门\n\n课程乙\n\n📊 总加权平均分：93.00"
+	exact := splitGradeMessages([]string{"课程甲"}, []string{"课程乙"}, "93.00", len(want))
+	if len(exact) != 1 || exact[0].Title != "🎓 成绩提醒" || exact[0].Body != want {
+		t.Fatalf("unexpected notification at exact byte limit: %+v", exact)
+	}
 	var added []string
 	for i := 1; i <= 30; i++ {
 		added = append(added, fmt.Sprintf("高等数学与数据结构综合实验课程%d\n学期：大二第二学期\n平时成绩：95\n期末成绩：92\n总成绩：93\n学分：4.0", i))
@@ -671,13 +676,13 @@ func TestGradesAndHealthRefactorRegressions(t *testing.T) {
 		t.Fatalf("small clock jitter bypassed cooldown: sent=%d", sent)
 	}
 
-	// Negative consecutive_failures is rejected by readStatus and recovered by loadStatusForCheck.
+	// Negative consecutive_failures is rejected by loadStatus and recovered by loadStatusForCheck.
 	a, _, _ := newTestApp(t)
 	if err := atomicWrite(a.path(statusFile), []byte(`{"status":"UNHEALTHY","consecutive_failures":-3}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := a.readStatus(); err == nil {
-		t.Fatal("readStatus accepted negative consecutive_failures")
+	if _, err := a.loadStatus(); err == nil {
+		t.Fatal("loadStatus accepted negative consecutive_failures")
 	}
 	recovered, err := a.loadStatusForCheck()
 	if err != nil || recovered.State != "" || recovered.Failures != 0 {

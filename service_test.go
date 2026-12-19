@@ -340,7 +340,7 @@ func TestServiceRefactorRegressions(t *testing.T) {
 			return nil
 		},
 	}
-	if err := ctl.bootstrap(ctx, "user/501", "user/501/"+label, "/tmp/job.plist"); !errors.Is(err, context.Canceled) || attempts != 1 {
+	if err := ctl.bootstrap(ctx, launchJob{domain: "user/501"}, "/tmp/job.plist"); !errors.Is(err, context.Canceled) || attempts != 1 {
 		t.Fatalf("bootstrap retried after cancellation: err=%v attempts=%d", err, attempts)
 	}
 

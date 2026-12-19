@@ -512,10 +512,10 @@ func TestLaunchSummaryAndServiceStatus(t *testing.T) {
 	}
 }
 `)
-	gotLines := launchSummary(sample)
+	gotLines, _ := launchTopLevel(sample)
 	wantLines := []string{"state = not running", "runs = 276", "last exit code = 0"}
 	if strings.Join(gotLines, "\n") != strings.Join(wantLines, "\n") {
-		t.Fatalf("launchSummary = %q, want %q", gotLines, wantLines)
+		t.Fatalf("launchTopLevel = %q, want %q", gotLines, wantLines)
 	}
 
 	a, stdout, _ := newTestApp(t)
@@ -530,7 +530,8 @@ func TestLaunchSummaryAndServiceStatus(t *testing.T) {
 	}
 
 	// Healthy + matching plist.
-	if err := a.serviceStatus(plistPath, def, c, nil, sample, true); err != nil {
+	job := launchJob{domain: "user/501", info: sample, loaded: true}
+	if err := a.serviceStatus(plistPath, def, c, nil, job, launchJob{}); err != nil {
 		t.Fatalf("expected healthy status, got %v", err)
 	}
 	if strings.Contains(stdout.String(), "state = active") || !strings.Contains(stdout.String(), "state = not running") || !strings.Contains(stdout.String(), "后台程序:") {
@@ -540,7 +541,7 @@ func TestLaunchSummaryAndServiceStatus(t *testing.T) {
 	// Invalid config with existing plist must not misdirect user to run restart.
 	stdout.Reset()
 	cfgErr := errors.New("bad config")
-	if err := a.serviceStatus(plistPath, def, config{}, cfgErr, sample, true); !errors.Is(err, cfgErr) {
+	if err := a.serviceStatus(plistPath, def, config{}, cfgErr, job, launchJob{}); !errors.Is(err, cfgErr) {
 		t.Fatalf("expected configErr, got %v", err)
 	}
 	if strings.Contains(stdout.String(), "find-score restart") || !strings.Contains(stdout.String(), "配置状态: 无效") {
@@ -552,7 +553,7 @@ func TestLaunchSummaryAndServiceStatus(t *testing.T) {
 	if err := atomicWrite(plistPath, []byte("outdated")); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.serviceStatus(plistPath, def, c, nil, sample, true); err == nil {
+	if err := a.serviceStatus(plistPath, def, c, nil, job, launchJob{}); err == nil {
 		t.Fatal("expected error for outdated plist")
 	}
 	if !strings.Contains(stdout.String(), "find-score restart") {
@@ -564,7 +565,7 @@ func TestLaunchSummaryAndServiceStatus(t *testing.T) {
 	if err := os.Mkdir(a.path(logFile), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.serviceStatus(plistPath, def, c, nil, nil, false); !errors.Is(err, unloaded) {
+	if err := a.serviceStatus(plistPath, def, c, nil, launchJob{}, launchJob{}); !errors.Is(err, unloaded) {
 		t.Fatalf("expected unloaded, got %v", err)
 	}
 	if err := os.Remove(a.path(logFile)); err != nil {
@@ -577,7 +578,8 @@ func TestLaunchSummaryAndServiceStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrongProg := []byte("gui/501/test = {\n\tstate = not running\n\tprogram = /old/find-score\n\truns = 5\n\tlast exit code = 0\n}\n")
-	if err := a.serviceStatus(plistPath, def, c, nil, wrongProg, true); err == nil || !strings.Contains(stdout.String(), "find-score restart") {
+	wrongJob := launchJob{domain: "user/501", info: wrongProg, loaded: true}
+	if err := a.serviceStatus(plistPath, def, c, nil, wrongJob, launchJob{}); err == nil || !strings.Contains(stdout.String(), "find-score restart") {
 		t.Fatalf("expected program mismatch error, got err=%v out=%s", err, stdout.String())
 	}
 
@@ -587,7 +589,7 @@ func TestLaunchSummaryAndServiceStatus(t *testing.T) {
 		if err := atomicWrite(a.path(statusFile), []byte(raw)); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.serviceStatus(plistPath, def, c, nil, sample, true); err == nil {
+		if err := a.serviceStatus(plistPath, def, c, nil, job, launchJob{}); err == nil {
 			t.Fatalf("status succeeded with invalid health data %s: %s", raw, stdout.String())
 		}
 	}
@@ -748,13 +750,15 @@ func TestCLIRefactorRegressions(t *testing.T) {
 		}
 	}
 
-	// logs normalizes CRLF line endings cleanly.
+	// Reading the tail keeps empty lines and normalizes CRLF.
 	a, stdout, _ := newTestApp(t)
-	if err := atomicWrite(a.path(logFile), []byte("line1\r\nline2\r\n")); err != nil {
+	if err := atomicWrite(a.path(logFile), []byte("line1\r\n\r\nline2\r\n")); err != nil {
 		t.Fatal(err)
 	}
-	if got := runOut(t, a, stdout, "logs"); got != "line1\nline2\n" {
-		t.Fatalf("logs did not normalize CRLF: %q", got)
+	for n, want := range map[string]string{"0": "line1\n\nline2\n", "1": "line2\n", "2": "\nline2\n", "30": "line1\n\nline2\n"} {
+		if got := runOut(t, a, stdout, "logs", "-n", n); got != want {
+			t.Fatalf("logs -n %s = %q, want %q", n, got, want)
+		}
 	}
 
 	// test-notify command succeeds and fails cleanly.

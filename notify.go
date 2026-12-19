@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -39,17 +38,12 @@ func parseBarkReply(data []byte) (error, bool) {
 	if reply.Code == 200 {
 		return nil, false
 	}
-	err := fmt.Errorf("Bark 返回异常 (code=%d)", reply.Code)
-	retry := !(reply.Code >= 400 && reply.Code < 500 && reply.Code != http.StatusTooManyRequests)
-	return err, retry
+	retry := reply.Code/100 != 4 || reply.Code == http.StatusTooManyRequests
+	return fmt.Errorf("Bark 返回异常 (code=%d)", reply.Code), retry
 }
 
 func deliverOnce(ctx context.Context, client *http.Client, method, raw string, body []byte) (error, bool) {
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, raw, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, raw, bytes.NewReader(body))
 	if err != nil {
 		return errors.New("构造通知请求失败"), false
 	}
@@ -57,38 +51,13 @@ func deliverOnce(ctx context.Context, client *http.Client, method, raw string, b
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	r, err := client.Do(req)
+	r, data, err := readResponse(client, req, maxNotifyReplyBytes)
+	if r != nil && r.StatusCode/100 != 2 {
+		retry := r.StatusCode == http.StatusTooManyRequests || r.StatusCode >= 500 || r.StatusCode < 300
+		return fmt.Errorf("HTTP %d", r.StatusCode), retry
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr, false
-		}
-		if errors.Is(err, context.Canceled) {
-			return context.Canceled, false
-		}
-		if isPermanentTLSErr(err) {
-			return errTLSVerify, false
-		}
-		return errors.New(safeNetErr(err)), true
-	}
-	data, readErr := io.ReadAll(io.LimitReader(r.Body, maxNotifyReplyBytes+1))
-	r.Body.Close()
-	if r.StatusCode >= 300 && r.StatusCode < 500 && r.StatusCode != http.StatusTooManyRequests {
-		return fmt.Errorf("HTTP %d", r.StatusCode), false
-	}
-	if r.StatusCode == http.StatusTooManyRequests || r.StatusCode >= 500 {
-		return fmt.Errorf("HTTP %d", r.StatusCode), true
-	}
-	if r.StatusCode/100 != 2 {
-		return fmt.Errorf("HTTP %d", r.StatusCode), true
-	}
-	if readErr != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr, false
-		}
-		if errors.Is(readErr, context.Canceled) {
-			return context.Canceled, false
-		}
-		return errors.New(safeNetErr(readErr)), true
+		return requestFailure(ctx, err)
 	}
 	if body == nil {
 		return nil, false
@@ -110,31 +79,15 @@ func (a *app) deliver(ctx context.Context, raw string, payload map[string]any) e
 			return errors.New("序列化通知内容失败")
 		}
 	}
-	client := a.notifyClient
-	if client == nil {
-		client = defaultNotifyClient()
-		defer client.CloseIdleConnections()
-	}
-	var lastErr error
-	for i := range attempts {
-		if i > 0 {
-			if err := sleepCtx(ctx, time.Second<<(i-1)); err != nil {
-				return err
-			}
+	for i := 0; ; i++ {
+		err, retry := deliverOnce(ctx, a.notifyClient, method, raw, body)
+		if !retry || i+1 == attempts {
+			return err
 		}
-		err, retry := deliverOnce(ctx, client, method, raw, body)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if !retry {
+		if err := sleepCtx(ctx, time.Second<<i); err != nil {
 			return err
 		}
 	}
-	if lastErr == nil {
-		return errors.New("请求失败")
-	}
-	return lastErr
 }
 
 func (a *app) send(ctx context.Context, c config, msg notification) error {

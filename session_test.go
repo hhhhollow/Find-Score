@@ -344,7 +344,7 @@ func TestLogin(t *testing.T) {
 
 func TestPages(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"empty", "invalid", "missing", "nonobject", "null", "expired", "html", "error", "retry", "pages", "repeat", "details"} {
+	for _, mode := range []string{"empty", "invalid", "trailing", "missing", "nonobject", "null", "expired", "html", "error", "retry", "pages", "repeat", "details"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			a, _, _ := newTestApp(t)
@@ -357,8 +357,12 @@ func TestPages(t *testing.T) {
 				}
 				code, body := 200, `{"code":"0","datas":{"cxwdcj":{"rows":[]}}}`
 				switch mode {
+				case "empty":
+					body += " \t\r\n"
 				case "invalid":
 					body = "bad"
+				case "trailing":
+					body += "{}"
 				case "missing":
 					body = `{"code":"0"}`
 				case "nonobject":
@@ -410,7 +414,7 @@ func TestPages(t *testing.T) {
 				}
 				return
 			}
-			gs, err := s.pages(ctx)
+			gs, err := s.pages(ctx, "")
 			switch mode {
 			case "empty":
 				if err != nil || len(gs) != 0 {
@@ -563,13 +567,16 @@ func TestCookieTTLIdentityAndDefaults(t *testing.T) {
 func TestSessionHardeningRegressions(t *testing.T) {
 	t.Parallel()
 	// Malformed rows are rejected; large numeric WID preserves exact precision; string false/0 flags are falsy.
-	for _, badRow := range []string{`{}`, `{"XNXQDM":"T","KCH":"CS","KCM":"课程"}`, `{"XNXQDM":"T","KCH":"CS","KCM":"课程","XSZCJ":{"error":1}}`} {
+	for _, badRow := range []string{
+		`{}`, `{"XNXQDM":"T","KCH":"CS","KCM":"课程"}`, `{"XNXQDM":"T","KCH":"CS","KCM":"课程","XSZCJ":{"error":1}}`,
+		`{"KCH":"CS","XSZCJ":null}`, `{"KCH":"CS","XSZCJ":"  "}`, `{"XH":[],"KCH":"CS","XSZCJ":"90"}`,
+	} {
 		a, _, _ := newTestApp(t)
 		s := a.newSession(nil)
 		s.Transport = transport(func(r *http.Request) (*http.Response, error) {
 			return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[`+badRow+`]}}}`), nil
 		})
-		if _, err := s.pages(context.Background()); err == nil {
+		if _, err := s.pages(context.Background(), ""); err == nil {
 			t.Fatalf("accepted malformed row %s", badRow)
 		}
 	}
@@ -578,7 +585,7 @@ func TestSessionHardeningRegressions(t *testing.T) {
 	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		return response(r, 200, `{"code":"0","datas":{"cxwdcj":{"rows":[{"KCH":"A","WID":9007199254740993,"XSZCJ":90.0,"FXCJ":"0"}]}}}`), nil
 	})
-	gs, err := s.pages(context.Background())
+	gs, err := s.pages(context.Background(), "")
 	if err != nil || len(gs) != 1 || gs[0].ID != "9007199254740993" || gs[0].Items {
 		t.Fatalf("precision/flag regression: %+v (%v)", gs, err)
 	}

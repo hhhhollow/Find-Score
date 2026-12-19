@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -216,23 +217,16 @@ func (g grade) format(user, previous string, updated bool) string {
 }
 
 func truncateUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
 	if len(s) <= maxBytes {
 		return s
 	}
 	const ellipsis = "..."
 	if maxBytes <= len(ellipsis) {
-		return ellipsis[:maxBytes]
+		return ellipsis[:max(0, maxBytes)]
 	}
-	limit := maxBytes - len(ellipsis)
-	end := 0
-	for i := range s {
-		if i > limit {
-			break
-		}
-		end = i
+	end := maxBytes - len(ellipsis)
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
 	}
 	return s[:end] + ellipsis
 }
@@ -245,7 +239,7 @@ func fitGradeItem(item string, maxBytes int) string {
 		if len(rest)+1 < maxBytes {
 			return truncateUTF8(first, maxBytes-len(rest)-1) + "\n" + rest
 		}
-		for _, line := range strings.Split(rest, "\n") {
+		for line := range strings.SplitSeq(rest, "\n") {
 			if strings.HasPrefix(line, "总成绩：") {
 				if len(line)+1 < maxBytes {
 					return truncateUTF8(first, maxBytes-len(line)-1) + "\n" + line
@@ -258,94 +252,61 @@ func fitGradeItem(item string, maxBytes int) string {
 }
 
 func splitGradeMessages(added, changed []string, avg string, maxBytes int) []notification {
-	if len(added) == 0 && len(changed) == 0 && avg == "" {
-		return nil
-	}
-	var sections []string
-	if len(added) > 0 {
-		sections = append(sections, fmt.Sprintf("🎓 新成绩 %d 门\n\n%s", len(added), strings.Join(added, "\n\n")))
-	}
-	if len(changed) > 0 {
-		sections = append(sections, fmt.Sprintf("🔄 成绩变更 %d 门\n\n%s", len(changed), strings.Join(changed, "\n\n")))
-	}
-	if avg != "" {
-		sections = append(sections, "📊 总加权平均分："+avg)
-	}
-	full := strings.Join(sections, "\n\n")
-	if len(full) <= maxBytes {
-		return []notification{{Title: "🎓 成绩提醒", Body: full}}
-	}
-
-	var chunks []string
-	var cur strings.Builder
+	const title = "🎓 成绩提醒"
+	var msgs []notification
+	parts := make([]string, 0, 4)
+	used := 0 // Includes the separator before the next item.
 	flush := func() {
-		if cur.Len() > 0 {
-			chunks = append(chunks, cur.String())
-			cur.Reset()
+		if len(parts) > 0 {
+			msgs = append(msgs, notification{Title: title, Body: strings.Join(parts, "\n\n")})
+			parts, used = parts[:0], 0
 		}
 	}
 	appendPiece := func(piece string) {
 		piece = truncateUTF8(piece, maxBytes)
-		if cur.Len() == 0 {
-			cur.WriteString(piece)
-			return
+		if used+len(piece) > maxBytes {
+			flush()
 		}
-		if cur.Len()+2+len(piece) <= maxBytes {
-			cur.WriteString("\n\n")
-			cur.WriteString(piece)
-			return
-		}
-		flush()
-		cur.WriteString(piece)
+		parts = append(parts, piece)
+		used += len(piece) + 2
 	}
-	appendSection := func(header string, items []string) {
+	appendSection := func(label string, items []string) {
 		if len(items) == 0 {
 			return
 		}
+		header := label + strconv.Itoa(len(items)) + " 门"
 		first := items[0]
 		if avail := maxBytes - len(header) - 2; avail > 0 {
 			first = fitGradeItem(first, avail)
 		}
 		appendPiece(header + "\n\n" + first)
-		cont := header + "（续）\n\n"
 		for _, rawItem := range items[1:] {
 			item := fitGradeItem(rawItem, maxBytes)
-			if cur.Len() > 0 && cur.Len()+2+len(item) <= maxBytes {
-				cur.WriteString("\n\n")
-				cur.WriteString(item)
-				continue
+			if used+len(item) > maxBytes {
+				flush()
+				cont := header + "（续）\n\n"
+				avail := maxBytes - len(cont)
+				if len(item) <= avail {
+					item = cont + item
+				} else if avail >= minContItemBytes {
+					item = cont + fitGradeItem(rawItem, avail)
+				}
 			}
-			flush()
-			if len(cont)+len(item) <= maxBytes {
-				cur.WriteString(cont)
-				cur.WriteString(item)
-			} else if avail := maxBytes - len(cont); avail >= minContItemBytes {
-				cur.WriteString(cont)
-				cur.WriteString(fitGradeItem(rawItem, avail))
-			} else {
-				cur.WriteString(item)
-			}
+			appendPiece(item)
 		}
 	}
 
-	if len(added) > 0 {
-		appendSection(fmt.Sprintf("🎓 新成绩 %d 门", len(added)), added)
-	}
-	if len(changed) > 0 {
-		appendSection(fmt.Sprintf("🔄 成绩变更 %d 门", len(changed)), changed)
-	}
+	appendSection("🎓 新成绩 ", added)
+	appendSection("🔄 成绩变更 ", changed)
 	if avg != "" {
 		appendPiece("📊 总加权平均分：" + avg)
 	}
 	flush()
 
-	msgs := make([]notification, len(chunks))
-	for i, chunk := range chunks {
-		title := "🎓 成绩提醒"
-		if len(chunks) > 1 {
-			title = fmt.Sprintf("🎓 成绩提醒 (%d/%d)", i+1, len(chunks))
+	if len(msgs) > 1 {
+		for i := range msgs {
+			msgs[i].Title = fmt.Sprintf("%s (%d/%d)", title, i+1, len(msgs))
 		}
-		msgs[i] = notification{Title: title, Body: chunk}
 	}
 	return msgs
 }
@@ -395,18 +356,18 @@ func (s *session) sendGradeBatches(ctx context.Context, c config, progressPath s
 			start = prog.Sent
 		}
 	}
-	bodies := make([]string, 0, len(msgs))
-	for i := 0; i < start; i++ {
-		bodies = append(bodies, msgs[i].Body)
-	}
-	for i := start; i < len(msgs); i++ {
+	bodies := make([]string, len(msgs))
+	for i, msg := range msgs {
+		bodies[i] = msg.Body
+		if i < start {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := send(ctx, msgs[i]); err != nil {
+		if err := send(ctx, msg); err != nil {
 			return nil, fmt.Errorf("Bark 通知失败，缓存未更新，下次会重试: %w", err)
 		}
-		bodies = append(bodies, msgs[i].Body)
 		if len(msgs) > 1 {
 			if err := saveJSON(progressPath, pushProgress{Hash: fp, Sent: i + 1}); err != nil {
 				s.app.logf("保存推送进度失败，重试时可能重复通知: %v", err)
@@ -447,7 +408,7 @@ func (s *session) compare(ctx context.Context, c config, gs []grade, always bool
 				migrated = true
 			}
 		}
-		if old != nil && ok && scoresEqual(score, g.Score) {
+		if ok && scoresEqual(score, g.Score) {
 			next[k] = score
 			continue
 		}

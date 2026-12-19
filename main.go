@@ -61,24 +61,25 @@ func (a *app) showConfig(c config) error {
 
 func (a *app) logs(n int) error {
 	data, err := os.ReadFile(a.path(logFile))
-	if errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintln(a.stdout, "暂无日志")
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		fmt.Fprintln(a.stdout, "暂无日志")
 		return nil
 	}
-	content := strings.ReplaceAll(string(data), "\r\n", "\n")
-	content = strings.TrimRight(content, "\r\n")
-	lines := strings.Split(content, "\n")
-	if n > 0 && len(lines) > n {
-		lines = lines[len(lines)-n:]
+	data = bytes.TrimRight(data, "\r\n")
+	if n > 0 {
+		start := len(data)
+		for range n {
+			start = bytes.LastIndexByte(data[:start], '\n')
+			if start < 0 {
+				break
+			}
+		}
+		data = data[start+1:]
 	}
-	fmt.Fprintln(a.stdout, strings.Join(lines, "\n"))
+	fmt.Fprintln(a.stdout, strings.ReplaceAll(string(data), "\r\n", "\n"))
 	return nil
 }
 
@@ -92,46 +93,34 @@ func resolveExecutable() (string, error) {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		return resolved, nil
 	}
-	if abs, err := filepath.Abs(exe); err == nil {
-		return abs, nil
-	}
-	return exe, nil
+	return filepath.Abs(exe)
 }
 
 func run(ctx context.Context, args []string) error {
-	return runWithApp(ctx, nil, args)
+	a := newApp()
+	defer a.notifyClient.CloseIdleConnections()
+	return a.run(ctx, args)
 }
 
 func (a *app) run(ctx context.Context, args []string) error {
-	return runWithApp(ctx, a, args)
-}
-
-func runWithApp(ctx context.Context, a *app, args []string) error {
-	stdout := io.Writer(os.Stdout)
-	if a != nil && a.stdout != nil {
-		stdout = a.stdout
-	}
 	action := "check"
 	if len(args) > 0 {
-		action = args[0]
-		args = args[1:]
+		action, args = args[0], args[1:]
 	}
 	fs := flag.NewFlagSet("find-score", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var manual, always, importing, clear bool
 	var n int
 	switch action {
-	case "-h", "--help", "help":
+	case "-h", "--help", "help", "--version":
 		if len(args) != 0 {
 			return usage
 		}
-		fmt.Fprintln(stdout, help)
-		return nil
-	case "--version":
-		if len(args) != 0 {
-			return usage
+		if action == "--version" {
+			fmt.Fprintln(a.stdout, "find-score", version)
+		} else {
+			fmt.Fprintln(a.stdout, help)
 		}
-		fmt.Fprintln(stdout, "find-score", version)
 		return nil
 	case "check":
 		fs.BoolVar(&manual, "manual", false, "输出摘要并等待查询锁")
@@ -148,25 +137,24 @@ func runWithApp(ctx context.Context, a *app, args []string) error {
 		return usage
 	}
 	if err := fs.Parse(args); err == flag.ErrHelp {
-		fmt.Fprintln(stdout, help)
-		fs.SetOutput(stdout)
+		fmt.Fprintln(a.stdout, help)
+		fs.SetOutput(a.stdout)
 		fs.PrintDefaults()
 		return nil
 	} else if err != nil || fs.NArg() != 0 || importing && clear || n < 0 {
 		return usage
 	}
 
-	if a == nil {
-		exe, err := resolveExecutable()
+	if a.dir == "" {
+		var err error
+		a.exe, err = resolveExecutable()
 		if err != nil {
 			return err
 		}
-		dir, err := runtimeDir(exe)
+		a.dir, err = runtimeDir(a.exe)
 		if err != nil {
 			return err
 		}
-		a = newApp(dir, exe)
-		defer a.close()
 	}
 	switch action {
 	case "start", "restart", "stop", "status", "render":
@@ -178,7 +166,7 @@ func runWithApp(ctx context.Context, a *app, args []string) error {
 	case "config":
 		fmt.Fprintln(a.stdout, "配置文件:", a.path(configFile))
 	}
-	c, err := a.loadConfig()
+	c, err := loadConfig(a.path(configFile))
 	if err != nil {
 		return err
 	}

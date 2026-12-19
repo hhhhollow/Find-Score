@@ -57,9 +57,6 @@ func legacyDomainFor(domain string) string {
 }
 
 func launch(ctx context.Context, args ...string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	out, err := exec.CommandContext(ctx, "/bin/launchctl", args...).CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -71,47 +68,38 @@ func launch(ctx context.Context, args ...string) error {
 }
 
 func launchPrint(ctx context.Context, target string) ([]byte, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	cmd := exec.CommandContext(ctx, "/bin/launchctl", "print", target)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	info, err := cmd.Output()
+	info, err := exec.CommandContext(ctx, "/bin/launchctl", "print", target).Output()
 	if err == nil {
 		return info, true, nil
 	}
 	if ctx.Err() != nil {
 		return nil, false, ctx.Err()
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && (exitErr.ExitCode() == 113 || exitErr.ExitCode() == 3) {
-		return nil, false, nil
-	}
-	msg := strings.TrimSpace(stderr.String())
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 125 {
-		if msg == "" {
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		if msg := strings.TrimSpace(string(exit.Stderr)); msg != "" {
+			err = fmt.Errorf("%w %s", err, msg)
+		}
+		switch exit.ExitCode() {
+		case 113, 3:
+			return nil, false, nil
+		case 125:
 			return nil, false, fmt.Errorf("%w: launchctl print: %w", domainUnavailable, err)
 		}
-		return nil, false, fmt.Errorf("%w: launchctl print: %w %s", domainUnavailable, err, msg)
 	}
-	if msg == "" {
-		return nil, false, fmt.Errorf("launchctl print: %w", err)
-	}
-	return nil, false, fmt.Errorf("launchctl print: %w %s", err, msg)
+	return nil, false, fmt.Errorf("launchctl print: %w", err)
 }
 
 func launchTopLevel(info []byte) ([]string, string) {
 	var lines []string
 	var program string
-	for _, raw := range strings.Split(string(info), "\n") {
+	for raw := range strings.SplitSeq(string(info), "\n") {
 		raw = strings.TrimRight(raw, "\r")
 		if !strings.HasPrefix(raw, "\t") || strings.HasPrefix(raw, "\t\t") || strings.HasPrefix(raw, "\t ") {
 			continue
 		}
 		body := raw[1:]
-		if strings.HasPrefix(body, "program =") {
-			program = strings.TrimPrefix(body[len("program ="):], " ")
+		if value, ok := strings.CutPrefix(body, "program ="); ok {
+			program = strings.TrimPrefix(value, " ")
 			continue
 		}
 		line := strings.TrimSpace(body)
@@ -122,28 +110,25 @@ func launchTopLevel(info []byte) ([]string, string) {
 	return lines, program
 }
 
-func launchSummary(info []byte) []string {
-	lines, _ := launchTopLevel(info)
-	return lines
+type launchJob struct {
+	domain           string
+	info             []byte
+	loaded           bool
+	bootoutRequested bool
 }
 
-func (a *app) serviceStatus(path string, def []byte, c config, configErr error, info []byte, loaded bool) error {
-	return a.serviceStatusFor(path, def, c, configErr, "", info, loaded, "", nil, false)
-}
+func (j launchJob) target() string { return j.domain + "/" + label }
 
-func (a *app) serviceStatusFor(path string, def []byte, c config, configErr error, domain string, info []byte, loaded bool, legacyDomain string, legacyInfo []byte, legacyLoaded bool) error {
+func (a *app) serviceStatus(path string, def []byte, c config, configErr error, current, legacy launchJob) error {
 	fmt.Fprintln(a.stdout, "定义文件:", path)
-	anyLoaded := loaded || legacyLoaded
-	displayInfo := info
-	displayDomain := domain
-	if !loaded && legacyLoaded {
-		displayInfo = legacyInfo
-		displayDomain = legacyDomain
+	job := current
+	if !current.loaded && legacy.loaded {
+		job = legacy
 	}
-	if anyLoaded && displayDomain != "" {
-		fmt.Fprintln(a.stdout, "会话域:", displayDomain)
+	if job.loaded {
+		fmt.Fprintln(a.stdout, "会话域:", job.domain)
 	}
-	summaryLines, loadedProgram := launchTopLevel(displayInfo)
+	summaryLines, loadedProgram := launchTopLevel(job.info)
 	for _, line := range summaryLines {
 		fmt.Fprintln(a.stdout, line)
 	}
@@ -154,19 +139,18 @@ func (a *app) serviceStatusFor(path string, def []byte, c config, configErr erro
 			fmt.Fprintln(a.stdout, "后台任务定义缺失，修复配置后请执行 find-score start")
 		}
 	} else {
-		current, readErr := os.ReadFile(path)
-		fileValid := readErr == nil && bytes.Equal(current, def)
-		programMatch := !anyLoaded || loadedProgram == "" || loadedProgram == a.exe
-		sessionValid := !legacyLoaded
-		valid = fileValid && programMatch && sessionValid
+		data, readErr := os.ReadFile(path)
+		fileValid := readErr == nil && bytes.Equal(data, def)
+		programMatch := !job.loaded || loadedProgram == "" || loadedProgram == a.exe
+		valid = fileValid && programMatch && !legacy.loaded
 		switch {
 		case valid:
 			fmt.Fprintln(a.stdout, "后台程序:", a.exe)
-		case loaded && legacyLoaded:
-			fmt.Fprintf(a.stdout, "检测到旧版图形会话 (%s) 中仍有同名任务，请执行 find-score restart 清理\n", legacyDomain)
-		case !loaded && legacyLoaded:
-			fmt.Fprintf(a.stdout, "后台任务仍在旧版图形会话 (%s) 中运行，请执行 find-score restart 迁移至后台会话\n", legacyDomain)
-		case fileValid && !programMatch:
+		case current.loaded && legacy.loaded:
+			fmt.Fprintf(a.stdout, "检测到旧版图形会话 (%s) 中仍有同名任务，请执行 find-score restart 清理\n", legacy.domain)
+		case legacy.loaded:
+			fmt.Fprintf(a.stdout, "后台任务仍在旧版图形会话 (%s) 中运行，请执行 find-score restart 迁移至后台会话\n", legacy.domain)
+		case fileValid:
 			fmt.Fprintln(a.stdout, "已加载程序:", loadedProgram)
 			fmt.Fprintln(a.stdout, "定义文件程序:", a.exe)
 			fmt.Fprintln(a.stdout, "已加载后台程序与当前版本不一致，请执行 find-score restart")
@@ -174,17 +158,13 @@ func (a *app) serviceStatusFor(path string, def []byte, c config, configErr erro
 			fmt.Fprintln(a.stdout, "后台任务定义缺失或已过期，请执行 find-score restart")
 		}
 	}
-	interval := c.Interval
-	if configErr != nil || interval <= 0 {
-		interval = defaultInterval
-	}
-	ok, healthErr := a.printHealthFor(interval, c.JWXT.Username)
+	ok, healthErr := a.printHealthFor(c.Interval, c.JWXT.Username)
 	fmt.Fprintln(a.stdout, "=== 最近日志 ===")
 	logErr := a.logs(15)
 	if logErr != nil {
 		fmt.Fprintf(a.stdout, "读取日志失败: %v\n", logErr)
 	}
-	if !anyLoaded {
+	if !job.loaded {
 		return unloaded
 	}
 	if configErr != nil {
@@ -196,10 +176,7 @@ func (a *app) serviceStatusFor(path string, def []byte, c config, configErr erro
 	if !ok || !valid {
 		return errors.New("请检查后台任务或查询状态")
 	}
-	if logErr != nil {
-		return logErr
-	}
-	return nil
+	return logErr
 }
 
 type launchControl struct {
@@ -207,42 +184,44 @@ type launchControl struct {
 	print func(context.Context, string) ([]byte, bool, error)
 }
 
-func (ctl launchControl) probeLegacy(ctx context.Context, target string) ([]byte, bool, error) {
-	if target == "" {
-		return nil, false, nil
+type serviceState struct {
+	path              string
+	ctl               launchControl
+	current, legacy   launchJob
+	oldDef            []byte
+	hadOld, installed bool
+}
+
+func (s *serviceState) probe(ctx context.Context, job *launchJob) error {
+	info, loaded, err := s.ctl.print(ctx, job.target())
+	if job == &s.legacy && errors.Is(err, domainUnavailable) {
+		info, loaded, err = nil, false, nil
 	}
-	info, loaded, err := ctl.print(ctx, target)
-	if errors.Is(err, domainUnavailable) {
-		return nil, false, nil
-	}
-	return info, loaded, err
+	job.info, job.loaded = info, loaded
+	return err
 }
 
 // bootout can finish asynchronously. A failed probe is not evidence that the
 // job disappeared, and must not allow the plist to be removed or replaced.
-func (ctl launchControl) waitUnloaded(ctx context.Context, target string, allowUnavailable bool) error {
+func (s *serviceState) waitUnloaded(ctx context.Context, job *launchJob) error {
 	for i := 0; i <= 10; i++ {
 		if i > 0 {
 			if err := sleepCtx(ctx, 200*time.Millisecond); err != nil {
 				return err
 			}
 		}
-		_, loaded, err := ctl.print(ctx, target)
-		if allowUnavailable && errors.Is(err, domainUnavailable) {
-			return ctx.Err()
-		}
-		if err != nil {
+		if err := s.probe(ctx, job); err != nil {
 			return err
 		}
-		if !loaded {
+		if !job.loaded {
 			return ctx.Err()
 		}
 	}
 	return unloadTimeout
 }
 
-func (ctl launchControl) bootstrap(ctx context.Context, domain, target, path string) error {
-	if err := ctl.run(ctx, "enable", target); err != nil {
+func (ctl launchControl) bootstrap(ctx context.Context, job launchJob, path string) error {
+	if err := ctl.run(ctx, "enable", job.target()); err != nil {
 		return err
 	}
 	var bootErr error
@@ -252,7 +231,7 @@ func (ctl launchControl) bootstrap(ctx context.Context, domain, target, path str
 				return err
 			}
 		}
-		if bootErr = ctl.run(ctx, "bootstrap", domain, path); bootErr == nil {
+		if bootErr = ctl.run(ctx, "bootstrap", job.domain, path); bootErr == nil {
 			return nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -275,49 +254,29 @@ func (a *app) service(ctx context.Context, action string) error {
 	return a.manageService(ctx, action, path, domain, launchControl{run: launch, print: launchPrint})
 }
 
-func (a *app) stopService(ctx context.Context, path, target, legacyTarget string, loaded, legacyLoaded bool, ctl launchControl) error {
-	if loaded {
-		if err := ctl.run(ctx, "bootout", target); err != nil {
+func (s *serviceState) unload(ctx context.Context) error {
+	for _, job := range []*launchJob{&s.current, &s.legacy} {
+		if !job.loaded {
+			continue
+		}
+		err := s.ctl.run(ctx, "bootout", job.target())
+		if err != nil && ctx.Err() == nil {
 			return err
 		}
-		if err := ctl.waitUnloaded(ctx, target, false); err != nil {
+		// A canceled launchctl may already have submitted the bootout.
+		job.bootoutRequested = true
+		if err != nil {
+			return ctx.Err()
+		}
+		if err := s.waitUnloaded(ctx, job); err != nil {
 			return err
 		}
 	}
-	if legacyLoaded {
-		if err := ctl.run(ctx, "bootout", legacyTarget); err != nil {
-			return err
-		}
-		if err := ctl.waitUnloaded(ctx, legacyTarget, true); err != nil {
-			return err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	fmt.Fprintln(a.stdout, "后台任务已停止")
-	return nil
+	return ctx.Err()
 }
 
-type serviceDeployState struct {
-	path           string
-	domain         string
-	target         string
-	legacyDomain   string
-	legacyTarget   string
-	oldDef         []byte
-	hadOld         bool
-	installed      bool
-	unloadedUser   bool
-	unloadedLegacy bool
-	ctl            launchControl
-}
-
-func (s *serviceDeployState) restore(cause error) error {
-	hadLoaded := s.unloadedUser || s.unloadedLegacy
+func (s *serviceState) restore(cause error) error {
+	hadLoaded := s.current.bootoutRequested || s.legacy.bootoutRequested
 	if !s.hadOld {
 		if s.installed {
 			if removeErr := os.Remove(s.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
@@ -340,89 +299,53 @@ func (s *serviceDeployState) restore(cause error) error {
 		}
 		return cause
 	}
-	restoreDomain, restoreTarget, allowUnavailable := s.domain, s.target, false
-	if s.unloadedLegacy && (!s.unloadedUser || !bytes.Contains(s.oldDef, []byte("<string>Background</string>"))) {
-		restoreDomain, restoreTarget, allowUnavailable = s.legacyDomain, s.legacyTarget, true
+	job := &s.current
+	if s.legacy.bootoutRequested && (!s.current.bootoutRequested || !bytes.Contains(s.oldDef, []byte("<string>Background</string>"))) {
+		job = &s.legacy
 	}
 	// Recovery must also work when the original operation was canceled.
 	restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if !s.installed {
-		if err := s.ctl.waitUnloaded(restoreCtx, restoreTarget, allowUnavailable); err != nil {
+		if err := s.waitUnloaded(restoreCtx, job); err != nil {
 			if errors.Is(err, unloadTimeout) {
 				return fmt.Errorf("%w（原后台任务仍在加载列表中，请检查 find-score status）", cause)
 			}
 			return fmt.Errorf("%w（无法确认原后台任务状态，请检查 find-score status）", cause)
 		}
 	}
-	if bootErr := s.ctl.bootstrap(restoreCtx, restoreDomain, restoreTarget, s.path); bootErr != nil {
+	if bootErr := s.ctl.bootstrap(restoreCtx, *job, s.path); bootErr != nil {
 		return fmt.Errorf("%w（已恢复旧定义文件，但重新加载旧任务失败: %v）", cause, bootErr)
 	}
 	return fmt.Errorf("%w（已恢复原后台任务）", cause)
 }
 
-func (a *app) deployService(ctx context.Context, path string, def []byte, domain, target, legacyDomain, legacyTarget string, loaded, legacyLoaded bool, ctl launchControl) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+func (s *serviceState) deploy(ctx context.Context, def []byte) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
 		return err
 	}
-	oldDef, oldReadErr := os.ReadFile(path)
-	hadOld := oldReadErr == nil
-	if oldReadErr != nil && !errors.Is(oldReadErr, os.ErrNotExist) {
-		return oldReadErr
+	var err error
+	s.oldDef, err = os.ReadFile(s.path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
+	s.hadOld = err == nil
 	// Check write and sync before interrupting the current job.
-	staged, err := stageFile(path, def)
+	staged, err := stageFile(s.path, def)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(staged)
-	state := serviceDeployState{
-		path:         path,
-		domain:       domain,
-		target:       target,
-		legacyDomain: legacyDomain,
-		legacyTarget: legacyTarget,
-		oldDef:       oldDef,
-		hadOld:       hadOld,
-		ctl:          ctl,
+	if err := s.unload(ctx); err != nil {
+		return s.restore(err)
 	}
-	if loaded {
-		if err := ctl.run(ctx, "bootout", target); err != nil {
-			if ctx.Err() != nil {
-				state.unloadedUser = true
-				return state.restore(ctx.Err())
-			}
-			return err
-		}
-		state.unloadedUser = true
-		if err := ctl.waitUnloaded(ctx, target, false); err != nil {
-			return state.restore(err)
-		}
+	if err := os.Rename(staged, s.path); err != nil {
+		return s.restore(err)
 	}
-	if legacyLoaded {
-		if err := ctl.run(ctx, "bootout", legacyTarget); err != nil {
-			if ctx.Err() != nil {
-				state.unloadedLegacy = true
-				return state.restore(ctx.Err())
-			}
-			return state.restore(err)
-		}
-		state.unloadedLegacy = true
-		if err := ctl.waitUnloaded(ctx, legacyTarget, true); err != nil {
-			return state.restore(err)
-		}
+	s.installed = true
+	if err := s.ctl.bootstrap(ctx, s.current, s.path); err != nil {
+		return s.restore(err)
 	}
-	if err := ctx.Err(); err != nil {
-		return state.restore(err)
-	}
-	if err := os.Rename(staged, path); err != nil {
-		return state.restore(err)
-	}
-	state.installed = true
-	if err := ctl.bootstrap(ctx, domain, target, path); err != nil {
-		return state.restore(err)
-	}
-	fmt.Fprintln(a.stdout, "后台任务已加载:", path)
 	return nil
 }
 
@@ -430,43 +353,48 @@ func (a *app) manageService(ctx context.Context, action, path, domain string, ct
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	target := domain + "/" + label
-	legacyDomain := legacyDomainFor(domain)
-	legacyTarget := ""
-	if legacyDomain != "" {
-		legacyTarget = legacyDomain + "/" + label
+	c, configErr := loadConfig(a.path(configFile))
+	if configErr != nil {
+		if action != "stop" && action != "status" {
+			return configErr
+		}
+		c.Interval = defaultInterval
 	}
-	c, configErr := a.loadConfig()
-	if configErr != nil && action != "stop" && action != "status" {
-		return configErr
-	}
-	interval := c.Interval
-	if configErr != nil || interval <= 0 {
-		interval = defaultInterval
-	}
-	def := plist(a.exe, a.dir, interval)
+	def := plist(a.exe, a.dir, c.Interval)
 	if action == "render" {
 		_, err := a.stdout.Write(def)
 		return err
 	}
-	info, loaded, printErr := ctl.print(ctx, target)
-	if printErr != nil {
-		return printErr
+	s := serviceState{path: path, ctl: ctl}
+	s.current.domain = domain
+	s.legacy.domain = legacyDomainFor(domain)
+	for _, job := range []*launchJob{&s.current, &s.legacy} {
+		if job.domain == "" {
+			continue
+		}
+		if err := s.probe(ctx, job); err != nil {
+			return err
+		}
 	}
-	legacyInfo, legacyLoaded, legacyErr := ctl.probeLegacy(ctx, legacyTarget)
-	if legacyErr != nil {
-		return legacyErr
-	}
-	if action == "status" {
-		return a.serviceStatusFor(path, def, c, configErr, domain, info, loaded, legacyDomain, legacyInfo, legacyLoaded)
-	}
-	if action == "stop" {
-		return a.stopService(ctx, path, target, legacyTarget, loaded, legacyLoaded, ctl)
-	}
-	if a.stderr != nil {
+	switch action {
+	case "status":
+		return a.serviceStatus(path, def, c, configErr, s.current, s.legacy)
+	case "stop":
+		if err := s.unload(ctx); err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		fmt.Fprintln(a.stdout, "后台任务已停止")
+	default:
 		for _, w := range c.Warnings {
 			fmt.Fprintln(a.stderr, "⚠️", w)
 		}
+		if err := s.deploy(ctx, def); err != nil {
+			return err
+		}
+		fmt.Fprintln(a.stdout, "后台任务已加载:", path)
 	}
-	return a.deployService(ctx, path, def, domain, target, legacyDomain, legacyTarget, loaded, legacyLoaded, ctl)
+	return nil
 }

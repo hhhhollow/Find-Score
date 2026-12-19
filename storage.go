@@ -44,10 +44,8 @@ type app struct {
 	schoolClient func([]cookie) *session
 }
 
-func newApp(dir, exe string) *app {
+func newApp() *app {
 	return &app{
-		dir:          dir,
-		exe:          exe,
 		stdin:        os.Stdin,
 		stdout:       os.Stdout,
 		stderr:       os.Stderr,
@@ -61,15 +59,9 @@ func (a *app) path(name string) string {
 	return filepath.Join(a.dir, name)
 }
 
-func (a *app) close() {
-	if a != nil && a.notifyClient != nil {
-		a.notifyClient.CloseIdleConnections()
-	}
-}
-
 func isPathError(err error) bool {
-	var pathErr *os.PathError
-	return errors.As(err, &pathErr) && !errors.Is(err, os.ErrNotExist)
+	_, ok := errors.AsType[*os.PathError](err)
+	return ok && !errors.Is(err, os.ErrNotExist)
 }
 
 func isWouldBlock(err error) bool {
@@ -77,23 +69,14 @@ func isWouldBlock(err error) bool {
 }
 
 func (a *app) logf(format string, args ...any) {
-	if a != nil && a.logger != nil {
+	if a.logger != nil {
 		a.logger.Printf(format, args...)
 	}
 }
 
+// main prints returned errors to stderr.
 func (a *app) logError(err error) {
-	if a == nil || err == nil {
-		return
-	}
-	// Avoid duplicating the error on stderr when main() will also print it to an interactive terminal.
-	if a.stderrIsTTY && a.fileLogger != nil {
-		a.fileLogger.Print(err)
-		return
-	}
-	if a.logger != nil {
-		a.logger.Print(err)
-	}
+	a.fileLogger.Print(err)
 }
 
 func runtimeDir(exe string) (string, error) {
@@ -117,12 +100,10 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
 	}
-	t := time.NewTimer(d)
-	defer t.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-t.C:
+	case <-time.After(d):
 		return nil
 	}
 }
@@ -146,8 +127,7 @@ func saveJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	return atomicWrite(path, data)
+	return atomicWrite(path, append(data, '\n'))
 }
 
 // Stage in the destination directory so the final rename is atomic. The
@@ -179,6 +159,23 @@ func atomicWrite(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
+func waitForLock(ctx context.Context, fd int, wait time.Duration) error {
+	until := time.Now().Add(wait)
+	for ctx.Err() == nil {
+		err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if !isWouldBlock(err) || !time.Now().Before(until) {
+			return err
+		}
+		if err := sleepCtx(ctx, min(300*time.Millisecond, time.Until(until))); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
 func (a *app) lock(ctx context.Context, wait time.Duration) (*os.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -187,30 +184,10 @@ func (a *app) lock(ctx context.Context, wait time.Duration) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	until := time.Now().Add(wait)
-	for {
-		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, unix.EINTR) {
-			if ctx.Err() != nil {
-				f.Close()
-				return nil, ctx.Err()
-			}
-			continue
-		}
-		if !isWouldBlock(err) || !time.Now().Before(until) {
-			f.Close()
-			return nil, err
-		}
-		step := min(300*time.Millisecond, time.Until(until))
-		if err := sleepCtx(ctx, step); err != nil {
-			f.Close()
-			return nil, err
-		}
+	if err = waitForLock(ctx, int(f.Fd()), wait); err == nil {
+		err = f.Truncate(0)
 	}
-	if err = f.Truncate(0); err == nil {
+	if err == nil {
 		_, err = fmt.Fprintln(f, os.Getpid())
 	}
 	if err != nil {
@@ -234,12 +211,10 @@ func (a *app) openLog() (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
-	fileLogger := log.New(f, "", log.LstdFlags)
-	a.fileLogger = fileLogger
+	a.fileLogger = log.New(f, "", log.LstdFlags)
+	a.logger = a.fileLogger
 	if a.stderrIsTTY {
 		a.logger = log.New(io.MultiWriter(f, a.stderr), "", log.LstdFlags)
-	} else {
-		a.logger = fileLogger
 	}
 	return func() error {
 		a.logger = nil

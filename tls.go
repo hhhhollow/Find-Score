@@ -100,8 +100,8 @@ func safeIssuer(u *url.URL) bool {
 }
 
 func fetchIssuer(ctx context.Context, raw string) []*x509.Certificate {
-	u, err := url.Parse(raw)
-	if err != nil || !safeIssuer(u) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil || !safeIssuer(req.URL) {
 		return nil
 	}
 	// Check the resolved address of each socket before connecting, including redirects.
@@ -131,10 +131,6 @@ func fetchIssuer(ctx context.Context, raw string) []*x509.Certificate {
 			}
 			return nil
 		},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
-	if err != nil {
-		return nil
 	}
 	res, err := client.Do(req)
 	if err != nil {
@@ -171,22 +167,15 @@ func missingAuthority(err error, leaf *x509.Certificate) bool {
 }
 
 func expandCachedFrontier(frontier, cached []*x509.Certificate) []*x509.Certificate {
-	// Include cached intermediates that actually sign the current chain so multi-hop AIA recovery can continue upward.
-	matched := append([]*x509.Certificate(nil), frontier...)
-	usedCached := make([]bool, len(cached))
-	for progress := true; progress; {
-		progress = false
-		for i, c := range cached {
-			if usedCached[i] || !intermediate(c) {
-				continue
-			}
-			for _, child := range matched {
-				if bytes.Equal(child.RawIssuer, c.RawSubject) && child.CheckSignatureFrom(c) == nil {
-					usedCached[i] = true
-					matched = append(matched, c)
-					progress = true
-					break
-				}
+	// Each matching issuer becomes the next child to check for a cached parent.
+	matched := slices.Clone(frontier)
+	used := make([]bool, len(cached))
+	for i := 0; i < len(matched); i++ {
+		child := matched[i]
+		for j, issuer := range cached {
+			if !used[j] && bytes.Equal(child.RawIssuer, issuer.RawSubject) && child.CheckSignatureFrom(issuer) == nil {
+				used[j] = true
+				matched = append(matched, issuer)
 			}
 		}
 	}
@@ -227,31 +216,28 @@ func verifyChain(state tls.ConnectionState, roots *x509.CertPool, caPath string,
 	}
 	// Fast path: verify without disk I/O when peer + system roots already form a complete chain.
 	_, err := leaf.Verify(opts)
-	if err == nil || !missingAuthority(err, leaf) {
+	if !missingAuthority(err, leaf) {
 		return err
 	}
 
 	var cached []*x509.Certificate
 	if caPath != "" {
 		if data, readErr := os.ReadFile(caPath); readErr == nil {
-			cached = certificates(data)
-			added := false
-			for _, c := range cached {
+			for _, c := range certificates(data) {
 				if intermediate(c) {
 					pool.AddCert(c)
-					added = true
-				}
-			}
-			if added {
-				_, err = leaf.Verify(opts)
-				if err == nil || !missingAuthority(err, leaf) {
-					return err
+					cached = append(cached, c)
 				}
 			}
 		}
 	}
-
-	frontier = expandCachedFrontier(frontier, cached)
+	if len(cached) > 0 {
+		_, err = leaf.Verify(opts)
+		if !missingAuthority(err, leaf) {
+			return err
+		}
+		frontier = expandCachedFrontier(frontier, cached)
+	}
 	knownCerts := make(map[string]bool, len(frontier))
 	for _, c := range frontier {
 		knownCerts[string(c.Raw)] = true
